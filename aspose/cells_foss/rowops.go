@@ -83,6 +83,34 @@ func (ws *Worksheet) shiftRows(row, delta int) {
 		ws.RowHeights = heights
 	}
 
+	// Hidden state and outline levels follow their rows the same way.
+	if len(ws.HiddenRows) > 0 {
+		hidden := make(map[int]bool, len(ws.HiddenRows))
+		for r, h := range ws.HiddenRows {
+			switch {
+			case delta < 0 && r == row:
+			case r >= row:
+				hidden[r+delta] = h
+			default:
+				hidden[r] = h
+			}
+		}
+		ws.HiddenRows = hidden
+	}
+	if len(ws.RowOutline) > 0 {
+		outline := make(map[int]int, len(ws.RowOutline))
+		for r, l := range ws.RowOutline {
+			switch {
+			case delta < 0 && r == row:
+			case r >= row:
+				outline[r+delta] = l
+			default:
+				outline[r] = l
+			}
+		}
+		ws.RowOutline = outline
+	}
+
 	// Merged ranges expand (insert) or shrink/vanish (delete).
 	ws.MergedCells = shiftRefList(ws.MergedCells, row, delta)
 
@@ -98,6 +126,30 @@ func (ws *Worksheet) shiftRows(row, delta int) {
 			links = append(links, hl)
 		}
 		ws.Hyperlinks = links
+	}
+
+	// Comments move with their cell; notes on a deleted row are dropped.
+	// Any anchor change regenerates the comments part (and its vmlDrawing)
+	// on save, since the preserved parts carry the old anchors.
+	if len(ws.Comments) > 0 {
+		comments := make([]*Comment, 0, len(ws.Comments))
+		changed := false
+		for _, cm := range ws.Comments {
+			newRef := shiftRangeRef(cm.Ref, row, delta)
+			if newRef == "" {
+				changed = true
+				continue
+			}
+			if newRef != cm.Ref {
+				changed = true
+			}
+			cm.Ref = newRef
+			comments = append(comments, cm)
+		}
+		ws.Comments = comments
+		if changed {
+			ws.commentsDirty = true
+		}
 	}
 
 	// Sheet-level and per-feature ranges: a range spanning the affected row

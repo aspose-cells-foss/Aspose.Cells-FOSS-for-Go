@@ -97,6 +97,38 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Doughnut chart with percent data labels.
+	doughnut := &cells_foss.Chart{
+		Type:       cells_foss.ChartTypeDoughnut,
+		Title:      "Revenue Share",
+		Series:     []*cells_foss.ChartSeries{{Name: "Revenue", Categories: "A2:A4", Values: "B2:B4"}},
+		Anchor:     cells_foss.ChartAnchor{Row: 6, Col: 0},
+		Width:      320,
+		Height:     320,
+		HoleSize:   60,
+		DataLabels: &cells_foss.ChartDataLabels{ShowPercent: true},
+	}
+	if err := ws.AddChart(doughnut); err != nil {
+		fmt.Fprintf(os.Stderr, "AddChart (doughnut): %v\n", err)
+		os.Exit(1)
+	}
+
+	// Radar chart with value data labels.
+	radar := &cells_foss.Chart{
+		Type:       cells_foss.ChartTypeRadar,
+		Title:      "Margin Profile",
+		Series:     []*cells_foss.ChartSeries{{Name: "Margin", Categories: "A2:A4", Values: "D2:D4"}},
+		Anchor:     cells_foss.ChartAnchor{Row: 24, Col: 0},
+		Width:      360,
+		Height:     320,
+		RadarStyle: "marker",
+		DataLabels: &cells_foss.ChartDataLabels{ShowValue: true},
+	}
+	if err := ws.AddChart(radar); err != nil {
+		fmt.Fprintf(os.Stderr, "AddChart (radar): %v\n", err)
+		os.Exit(1)
+	}
+
 	path := "outputfiles/chart.xlsx"
 	if err := wb.Save(path); err != nil {
 		fmt.Fprintf(os.Stderr, "Save: %v\n", err)
@@ -126,6 +158,9 @@ func main() {
 		if ch.Legend != nil {
 			fmt.Printf("    legend: position=%s overlay=%v\n", ch.Legend.Position, ch.Legend.Overlay)
 		}
+		if ch.DataLabels != nil {
+			fmt.Printf("    labels: value=%v percent=%v\n", ch.DataLabels.ShowValue, ch.DataLabels.ShowPercent)
+		}
 	}
-	fmt.Println("Open in Excel — bar, pie, and scatter charts appear next to the data.")
+	fmt.Println("Open in Excel — bar, pie, scatter, doughnut, and radar charts appear around the data.")
 }

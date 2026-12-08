@@ -19,6 +19,9 @@
 - [Conditional Formatting](#conditional-formatting)
 - [CSV Import/Export](#csv-importexport)
 - [Streaming Reader](#streaming-reader)
+- [Comments](#comments)
+- [Defined Names](#defined-names)
+- [Page Layout & Protection](#page-layout--protection)
 - [VBA Macros](#vba-macros)
 - [Encryption & Password Protection](#encryption--password-protection)
 - [API Reference](#api-reference)
@@ -199,6 +202,40 @@ cell, _ := ws.Cells().Get("A1")
 cell.SetStyle(style)
 ```
 
+### Extended Style Properties
+
+```go
+// Font extras.
+style.Font.Underline = "double"  // "", "single", "double", "singleAccounting", "doubleAccounting"
+style.Font.Strikeout = true
+style.Font.VertAlign = "superscript" // "", "superscript", "subscript"
+
+// Alignment extras.
+style.Alignment.Indent = 2        // indent levels
+style.Alignment.TextRotation = 45 // 0-90 up, 91-180 maps to negative, 255 vertical
+style.Alignment.ShrinkToFit = true
+
+// Fill background (second colour of patterned fills).
+style.Fill.BgColor = "FF00FF00"
+
+// Per-side border styles and colours — takes precedence over the
+// Top/Bottom/Left/Right booleans, which render enabled sides as "thin".
+style.Border = &cells_foss.Border{
+    Sides: &cells_foss.BorderSides{
+        Left:   cells_foss.BorderSide{Style: "medium", Color: "FF0000FF"},
+        Top:    cells_foss.BorderSide{Style: "dashed"},
+        Right:  cells_foss.BorderSide{},
+        Bottom: cells_foss.BorderSide{},
+    },
+}
+```
+
+All of these round-trip through save/load. Styles in loaded files are
+additionally preserved byte-for-byte inside styles.xml, so formatting
+details beyond this model (gradient fills, font schemes, …) survive edits
+on other cells; only styles created or edited through the API are rebuilt
+from the model.
+
 ### Alignment Constants
 
 | Constant | Value | Description |
@@ -262,7 +299,7 @@ err := ws.InsertRow(3)   // blank row at 3; old row 3 and below move down
 err = ws.DeleteRow(5)    // row 5 is removed; rows below move up
 ```
 
-Both take a 1-based row number and move everything row-aware along with the data: cells (values, formulas, styles), merged ranges, row heights, hyperlinks, the autofilter range, data-validation and conditional-formatting ranges, table and pivot-table ranges, chart data ranges, and picture and chart anchors. Ranges spanning an inserted row expand; ranges spanning a deleted row shrink, and features whose whole range vanishes (single-row merges, validations on the deleted row only) are dropped. Inserting fails when sheet content already reaches the last row (1048576).
+Both take a 1-based row number and move everything row-aware along with the data: cells (values, formulas, styles), merged ranges, row heights, hidden-row and outline state, comment anchors, hyperlinks, the autofilter range, data-validation and conditional-formatting ranges, table and pivot-table ranges, chart data ranges, and picture and chart anchors. Ranges spanning an inserted row expand; ranges spanning a deleted row shrink, and features whose whole range vanishes (single-row merges, validations on the deleted row only) are dropped. Inserting fails when sheet content already reaches the last row (1048576).
 
 Formula text is **not** rewritten: `=SUM(B2:B4)` keeps its references even when those rows move — update formulas yourself if the shift changes their meaning. See `examples/row_operations/`.
 
@@ -284,6 +321,21 @@ err = ws.SetRowHeight(1, 26)        // points, (0, 409.5]; default is 15
 ```
 
 Widths are keyed by column letter in `ws.ColumnWidths` (`map[string]float64`) and heights by 1-based row in `ws.RowHeights` (`map[int]float64`). Rows carrying only a height — no cells — are still written to the file.
+
+### Hidden Rows/Columns and Outline Grouping
+
+```go
+err := ws.SetRowHidden(6, true)         // hide row 6 (false reveals again)
+err := ws.SetColumnHidden("D", true)    // hide column D
+err := ws.SetRowOutlineLevel(4, 1)      // group row 4 at outline level 1-7
+err := ws.SetColumnOutlineLevel("E", 2) // level 0 removes the grouping
+```
+
+State is readable from `ws.HiddenRows` (`map[int]bool`), `ws.HiddenColumns`
+(`map[string]bool`), and `ws.RowOutline` / `ws.ColumnOutline` (levels 1-7).
+Hidden rows and columns without cells are still written so their state
+survives the round trip, and `InsertRow`/`DeleteRow` shift them along with
+the rest of the sheet.
 
 ### Frozen Panes
 
@@ -364,9 +416,17 @@ result, _ = cells_foss.CalculateFormula("IF(A1>0,SUM(B1:B5),0)", ws)
 result, _ = cells_foss.CalculateFormula(`A1&"!"`, ws)               // & concatenates
 ```
 
-Supported functions: `SUM`, `AVERAGE`, `MAX`, `MIN`, `COUNT`, `IF`, `AND`,
-`OR`, `NOT`, `COUNTIF`, `VLOOKUP`, `ROUND`, `ABS`, `POWER`, `SQRT`, `CONCAT`,
-`LEN`, `LEFT`, `RIGHT`, `MID`, `UPPER`, `LOWER`.
+Supported functions (53):
+
+| Group | Functions |
+|---|---|
+| Aggregation | `SUM`, `AVERAGE`, `MAX`, `MIN`, `COUNT`, `SUMPRODUCT` |
+| Criteria | `COUNTIF`, `COUNTIFS`, `SUMIF`, `SUMIFS`, `AVERAGEIF`, `AVERAGEIFS`, `MAXIFS`, `MINIFS` |
+| Lookup | `VLOOKUP` |
+| Logic | `IF`, `IFS`, `IFERROR`, `IFNA`, `AND`, `OR`, `NOT`, `TRUE`, `FALSE` |
+| Math | `ROUND`, `ABS`, `POWER`, `SQRT`, `INT`, `MOD` |
+| Text | `CONCAT`, `CONCATENATE`, `LEN`, `LEFT`, `RIGHT`, `MID`, `UPPER`, `LOWER`, `TRIM`, `SUBSTITUTE`, `FIND`, `SEARCH`, `REPT`, `EXACT`, `VALUE`, `TEXT` |
+| Date & time | `DATE`, `TODAY`, `NOW`, `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND` |
 
 Operators: `+` `-` `*` `/` `^` (power), `&` (string concatenation), and the
 comparisons `=` `<>` `<` `<=` `>` `>=` — at the top level as well as inside
@@ -425,6 +485,54 @@ An error inside an aggregation range propagates out (`SUM` over a range containi
 
 Text functions are Unicode-aware: `LEN("日本語")` is 3, and `LEFT`/`RIGHT`/`MID`
 never split UTF-8 sequences.
+
+### Recalculating a Workbook
+
+`CalculateFormula` evaluates a single formula on demand. To refresh the
+cached values (`<v>`) of **all** formula cells in dependency order — for
+example before saving, so other consumers see current results — use
+`CalculateAll`:
+
+```go
+c, _ := ws.Cells().Get("B7")
+c.SetFormula("SUM(B2:B6)")
+
+err := wb.CalculateAll()   // evaluates every formula, dependents last
+v, _ := c.AsFloat64()      // cached result now available
+```
+
+- Cross-sheet dependencies are ordered correctly; evaluation order is
+  deterministic (ties break by sheet, row, column).
+- Cells taking part in a reference cycle — or downstream of one — receive
+  `#VALUE!` as a value, not a Go error.
+- Results are written into the cells' cached values and marked modified so
+  they persist on save; a no-op recalculation leaves the workbook
+  untouched (byte-identical round-trip).
+- Shared-formula slave cells (which carry no formula text) are skipped.
+- `ws.CalculateSheet()` does the same but writes results only for that
+  sheet's cells.
+
+Recalculation stays *on demand*: editing a cell never triggers automatic
+re-evaluation — there is no live calculation engine.
+
+### Structured References (Tables)
+
+Formulas can address table columns like Excel does; table names are
+workbook-scoped and case-insensitive:
+
+```go
+tbl := ws.AddTable("A1:B10") // header row: Region, Sales
+result, _ := cells_foss.CalculateFormula("SUM(Sales[Amount])", ws)
+result, _ := cells_foss.CalculateFormula("SUM(Sales[[#Headers],[Amount]])", ws)
+result, _ := cells_foss.CalculateFormula(`VLOOKUP("North",Sales[#All],2,FALSE)`, ws)
+```
+
+Supported forms: `Table[Column]` and `Table[[#Data],[Column]]` (data body),
+`Table[[#Headers],[Column]]`, `Table[[#Totals],[Column]]` (when the table
+has a totals row), `Table[[#All],[Column]]`, and section-only references
+such as `Table[#Data]`. Columns resolve through `Table.Columns`, then
+header-cell text, then positional `Column1..N` names. Unknown table or
+column names produce a `*FormulaError`.
 
 > Formulas are written to the file on save. When opened in Excel, Excel will recalculate automatically.
 
@@ -626,8 +734,35 @@ ch.Grouping = "stacked"  // "clustered" (default), "stacked", "percentStacked"
 ch.GapWidth = 200        // gap between categories in percent (0 = Excel default 150)
 ```
 
-Advanced chart types (3D, combo, etc.), secondary axes, data labels, and
-gridline styling are not supported.
+### Doughnut and Radar Charts
+
+```go
+ch := &cells_foss.Chart{
+    Type:     cells_foss.ChartTypeDoughnut, // or ChartTypeRadar
+    Series:   []*cells_foss.ChartSeries{{Categories: "A2:A5", Values: "B2:B5"}},
+    HoleSize: 50,                            // doughnut only (0 → Excel default 75)
+    RadarStyle: "marker",                    // radar only: "", "standard", "marker", "filled"
+    Width: 400, Height: 300,
+}
+```
+
+Doughnut charts have no axes (like pie); radar charts carry the usual
+category/value axis configuration.
+
+### Data Labels
+
+```go
+ch.DataLabels = &cells_foss.ChartDataLabels{
+    ShowValue:        true,
+    ShowCategoryName: false,
+    ShowSeriesName:   true,
+    ShowPercent:      true, // meaningful on pie/doughnut
+}
+```
+
+Labels apply to every series of the chart (per-series labels, number
+formats, and label positioning are not modeled). Advanced chart types
+(3D, combo, etc.), secondary axes, and gridline styling are not supported.
 
 ---
 
@@ -798,6 +933,100 @@ sr.ProcessRows("Sheet1", func(rowIdx int, cells map[string]string) error {
 
 ---
 
+## Comments
+
+Cell notes (what modern Excel calls "notes", stored as legacy comments) can
+be created, read, edited, and removed. See `examples/comments/`.
+
+```go
+// Attach a note (one per cell; duplicates are rejected).
+c, err := ws.AddComment("B1", "Alice", "Provisional — pending audit")
+
+// Read notes back after load.
+for _, c := range ws.Comments {
+    fmt.Println(c.Ref, c.Author, c.Text)
+}
+
+// Edit or remove through the API so the change persists.
+ws.GetComment("B1").SetText("Audited")
+ws.RemoveComment("B1")
+```
+
+Comments round-trip through save/load together with the `vmlDrawing`
+companion Excel uses to display them: untouched comment parts are preserved
+byte-for-byte, and sheets whose comments were edited regenerate both parts.
+`InsertRow`/`DeleteRow` move comment anchors (notes on a deleted row are
+dropped). Rich-text runs inside loaded comments are flattened to plain text
+when the comments part is regenerated.
+
+---
+
+## Defined Names
+
+Named ranges and named formulas live in `Workbook.DefinedNames`. Loaded
+entries re-save verbatim (including unmodeled attributes) until edited
+through the API. See `examples/defined_names/`.
+
+```go
+// Workbook-wide constant and named range.
+wb.AddDefinedName(&cells_foss.DefinedName{
+    Name:     "TaxRate",
+    RefersTo: "0.19",
+    Comment:  "VAT rate",
+})
+wb.AddDefinedName(&cells_foss.DefinedName{
+    Name:     "Scores",
+    RefersTo: "Sheet1!$A$1:$A$3",
+})
+
+// Sheet-scoped name: LocalSheet is 1-based; 0 (default) is workbook-wide.
+wb.AddDefinedName(&cells_foss.DefinedName{
+    Name: "SheetLocal", RefersTo: "Data!$A$1", LocalSheet: 2,
+})
+
+wb.GetDefinedName("TaxRate").SetRefersTo("0.21", wb) // edit + mark dirty
+wb.RemoveDefinedName("SheetLocal")
+```
+
+Names must follow Excel's rules (no spaces, no leading digit, not a cell
+reference like `A1`/`R1C1`, not the reserved `_xlnm.` prefix, unique
+case-insensitively). Formulas do not resolve defined names yet, and
+renaming a sheet does not rewrite names that reference it.
+
+---
+
+## Page Layout & Protection
+
+Print settings and sheet protection are modeled for reading on every loaded
+sheet, and are regenerated from the model once changed through the setters
+(until then the loaded XML is preserved verbatim, including attributes the
+model does not cover).
+
+```go
+ws.SetPageSetup(&cells_foss.PageSetup{
+    Orientation: "landscape",
+    PaperSize:   9, // A4
+    FitToWidth:  1,
+})
+ws.SetPageMargins(&cells_foss.PageMargins{Left: 0.5, Right: 0.5, Top: 0.75, Bottom: 0.75})
+ws.SetPrintOptions(&cells_foss.PrintOptions{HorizontalCentered: true})
+
+// Excel-default protection: everything locked, cell selection allowed.
+ws.SetSheetProtection(cells_foss.NewSheetProtection(""))
+// …or fine-grained:
+sp := cells_foss.NewSheetProtection("hashed-pw")
+sp.FormatCells = false // allow formatting cells
+ws.SetSheetProtection(sp)
+
+ws.SetSheetProtection(nil) // remove protection
+```
+
+`SheetProtection.Password` holds Excel's stored hash form — the library
+neither computes nor verifies it. `InsertRow`/`DeleteRow` do not adjust
+print ranges inside preserved protection settings.
+
+---
+
 ## VBA Macros
 
 VBA support is **storage-only**: the library preserves the raw
@@ -864,6 +1093,9 @@ and other spec-compliant readers. Files written by older library versions
 | `LoadWorkbook(path) (*Workbook, error)` | Load from an .xlsx file |
 | `AddWorksheet(name) (*Worksheet, error)` | Append a named worksheet (validates Excel naming rules) |
 | `RenameWorksheet(index, name) error` | Rename a worksheet (same rules; marks the workbook modified) |
+| `AddDefinedName(*DefinedName) error` | Add a named range/formula (validates Excel's name rules) |
+| `GetDefinedName(name) *DefinedName` | Look up a defined name (case-insensitive) |
+| `RemoveDefinedName(name) error` | Remove a defined name |
 | `LoadWithPassword(path, pw) (*Workbook, error)` | Load from an encrypted file |
 | `LoadFrom(r io.Reader) (*Workbook, error)` | Load from a stream |
 | `LoadFromWithPassword(r io.Reader, pw) (*Workbook, error)` | Load a possibly encrypted stream |
@@ -877,6 +1109,7 @@ and other spec-compliant readers. Files written by older library versions
 | `ClearVBAProject()` | Detach the VBA project |
 | `ExportToCSV(idx, path, delim) error` | Export a worksheet to CSV |
 | `ImportFromCSV(path, name, delim) error` | Import a CSV as a new worksheet |
+| `CalculateAll() error` | Recalculate every formula cell in dependency order |
 
 ### Cells
 
@@ -943,12 +1176,24 @@ saved sheet XML.
 | `RemoveConditionalFormatting(ref) error` | Remove rules by range |
 | `InsertRow(row) error` | Insert a blank row, shifting content down (formulas not rewritten) |
 | `DeleteRow(row) error` | Delete a row, shifting content up (formulas not rewritten) |
+| `CalculateSheet() error` | Recalculate formulas, writing results only to this sheet |
 | `AddMergedCells(ref) error` | Merge a range of cells (refuses overlaps) |
 | `RemoveMergedCells(ref) error` | Un-merge a previously merged range |
 | `SetColumnWidth(col, width) error` | Set a column's width in character units |
 | `SetRowHeight(row, height) error` | Set a row's height in points |
+| `SetRowHidden(row, hidden) error` | Hide or reveal a row |
+| `SetColumnHidden(col, hidden) error` | Hide or reveal a column |
+| `SetRowOutlineLevel(row, level) error` | Group a row (levels 1-7; 0 clears) |
+| `SetColumnOutlineLevel(col, level) error` | Group a column (levels 1-7; 0 clears) |
 | `FreezePanes(row, col) error` | Freeze the top rows / leftmost columns |
 | `SetAutoFilter(ref) error` | Enable filter buttons over a range ("" clears) |
+| `AddComment(ref, author, text) (*Comment, error)` | Attach a cell note (one per cell) |
+| `GetComment(ref) *Comment` | Get the note on a cell (nil when none) |
+| `RemoveComment(ref) error` | Remove the note from a cell |
+| `SetPageSetup(*PageSetup)` | Set printed-page settings (nil removes) |
+| `SetPageMargins(*PageMargins)` | Set page margins in inches (nil removes) |
+| `SetPrintOptions(*PrintOptions)` | Set print options (nil removes) |
+| `SetSheetProtection(*SheetProtection)` | Protect/unprotect the sheet (nil removes) |
 | `AddHyperlink(ref, target) error` | Attach an external link to a cell |
 | `AddInternalHyperlink(ref, location) error` | Attach an in-workbook link to a cell |
 | `RemoveHyperlink(ref) error` | Detach the link from a cell |

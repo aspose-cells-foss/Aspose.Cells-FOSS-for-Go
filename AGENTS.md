@@ -85,18 +85,24 @@ aspose/cells_foss/              # Library source code (canonical location)
   style.go                      # Font, fill, border, alignment, number format
   number_format.go              # Number format codes (built-in ids + custom <numFmts>) and Excel date serial helpers (1900 date system)
   picture.go                    # Drawing objects
-  chart.go                      # Chart support (bar, line, pie, scatter, area) with axes, legend, and save/load
+  chart.go                      # Chart support (bar, line, pie, scatter, area, doughnut, radar) with axes, legend, data labels, and save/load
   table.go                      # Excel table support
   pivot_table.go                # Pivot table support with save/load
-  layout.go                     # Worksheet layout: merged cells, column widths, row heights, freeze panes, autoFilter
+  layout.go                     # Worksheet layout: merged cells, column widths, row heights, hidden rows/columns, outline grouping, freeze panes, autoFilter
   rowops.go                     # Worksheet.InsertRow/DeleteRow: shift cells and every range-bearing feature (formulas not rewritten)
   hyperlink.go                  # Cell hyperlinks (external via relationships, internal via location attribute)
+  comments.go                   # Cell notes (legacy comments): model, API, comments-part + vmlDrawing generation
+  defined_names.go              # Workbook defined names (named ranges/formulas): model, API, load/save
+  pagesetup.go                  # Page setup, page margins, print options, sheet protection models and generation
   datavalidation.go             # Validation models and enums (types + comparison operators, save/load)
   conditional_format.go         # Conditional formatting: cellIs/text/expression with DXF styles, plus colorScale, dataBar, iconSet, top10
   macro.go                      # VBA project storage (read/write binary data)
   errors.go                     # Custom error types
   csv_handler.go                # CSV import/export
-  formula_engine.go             # Formula evaluation: functions (SUM, AVERAGE, ROUND, ABS, IF, COUNTIF, VLOOKUP, etc.), arithmetic expressions (+ - * / ^ & with literals and nested calls), cross-sheet refs (Sheet2!A1, 'My Sheet'!B2:C3)
+  formula_engine.go             # Formula evaluation: 22 core functions, arithmetic/comparison expressions (+ - * / ^ & = <> < <= > >= with literals and nested calls), cross-sheet refs (Sheet2!A1, 'My Sheet'!B2:C3), Excel limits (8192 chars / 64 nesting)
+  functions_ext.go              # Extended function library (31): SUMIF(S)/COUNTIFS/AVERAGEIF(S)/MAXIFS/MINIFS, IFERROR/IFNA/IFS, INT/MOD/SUMPRODUCT, TRIM/SUBSTITUTE/FIND/SEARCH/REPT/VALUE/EXACT/TEXT, DATE/TODAY/NOW/YEAR/MONTH/DAY/HOUR/MINUTE/SECOND
+  recalc.go                     # Workbook.CalculateAll / Worksheet.CalculateSheet: dependency-ordered recalculation with cycle detection (cycles yield #VALUE!)
+  structured_refs.go            # Table structured references in formulas: Table[Col], Table[[#Headers],[Col]], Table[[#Data],[Col]], Table[#All]
   error_value.go                # Excel error values (#DIV/0! etc.) as cell values with Excel-style propagation through formulas
   streaming_reader.go           # Row-by-row reader for large files with filtering
   crypto.go                     # Encrypted workbooks (Agile Encryption)
@@ -218,15 +224,18 @@ made from misleading descriptions.
   wmf) and re-saved with matching extension and content type;
   `NewPicture`/`AddPicture` still accept only png/jpeg. Multi-sheet
   workbooks use correct per-sheet drawing and media part names.
-- **Charts support save/load with axes and legend.** Charts can be created, saved
-  to .xlsx files, and loaded back. Supported types: bar, line, pie, scatter, area.
-  Cartesian charts write spec-required axis ids plus optional axis titles, hidden
-  axes, and legend position/overlay; bar charts round-trip `BarDir`,
-  `Grouping`, and `GapWidth`, and the drawing display name loads into
-  `Chart.Name`. Advanced chart types (3D, combo, etc.), secondary axes, data
-  labels, and gridline styling are not supported; unmodeled chart formatting
-  in a loaded chart is lost when its sheet is modified. Chart data is
-  referenced by cell range, not embedded.
+- **Charts support save/load with axes, legend, and data labels.** Charts can
+  be created, saved to .xlsx files, and loaded back. Supported types: bar,
+  line, pie, scatter, area, doughnut (with `HoleSize`), radar (with
+  `RadarStyle`). Cartesian charts write spec-required axis ids plus optional
+  axis titles, hidden axes, and legend position/overlay; bar charts
+  round-trip `BarDir`, `Grouping`, and `GapWidth`; chart-level `DataLabels`
+  (show value/category/series/percent/legend key) round-trip; and the
+  drawing display name loads into `Chart.Name`. Advanced chart types (3D,
+  combo, etc.), secondary axes, per-series label formatting, and gridline
+  styling are not supported; unmodeled chart formatting in a loaded chart is
+  lost when its sheet is modified. Chart data is referenced by cell range,
+  not embedded.
 - **Pivot tables support basic save/load.** Pivot tables can be created, saved to
   .xlsx files, and loaded back with row fields, column fields, and data fields.
   Cross-sheet sources round-trip through `PivotTable.SourceSheet` (empty means
@@ -247,13 +256,24 @@ made from misleading descriptions.
   2010+ extensions (x14 data bar gradients, negative-value formats) are not
   supported.
 - **Layout covers the visual basics.** Merged cells, column widths, row heights,
-  freeze panes, autoFilter, and cell hyperlinks round-trip through save/load
-  (`layout.go`, `hyperlink.go`). Hidden rows/columns and outline grouping are
-  not modeled. sheetProtection, printOptions, pageMargins, pageSetup, comments,
-  and vmlDrawing parts are not modeled either, but they are cached raw on load
-  and re-emitted verbatim (with relationship ids renumbered) when their sheet
-  is regenerated, so edits no longer delete them; they cannot be read or
-  changed through the API.
+  hidden rows/columns, outline grouping (levels 1-7), freeze panes,
+  autoFilter, and cell hyperlinks round-trip through save/load (`layout.go`,
+  `hyperlink.go`). Page setup, margins, print options, and sheet protection
+  are modeled for reading and regenerate from the model once changed through
+  their `Set*` methods (`pagesetup.go`); until edited, the loaded raw XML is
+  re-emitted verbatim. `SheetProtection.Password` is Excel's stored hash —
+  the library neither computes nor verifies it. Other unmodeled sheet parts
+  (printerSettings binaries, ctrlProps) are cached raw on load and re-emitted
+  verbatim (with relationship ids renumbered) when their sheet is
+  regenerated.
+- **Comments are modeled, with regeneration caveats.** Cell notes round-trip
+  through `AddComment`/`GetComment`/`RemoveComment` and `ws.Comments`
+  (`comments.go`); row operations shift their anchors. Untouched comments
+  parts are preserved byte-for-byte; editing any comment on a sheet
+  regenerates its comments part (rich-text runs flatten to plain text) and
+  its vmlDrawing (note shapes only — legacy form-control shapes sharing the
+  vml part are not modeled and would be lost). Comment anchors use default
+  cell metrics, not the sheet's actual column widths.
 - **Renaming sheets does not rewrite references.** `Workbook.RenameWorksheet`
   validates Excel's naming rules and marks the workbook modified, but formulas,
   preserved definedNames, and chart series that mention the old sheet name keep
@@ -261,11 +281,16 @@ made from misleading descriptions.
 - **Row operations shift references but never formulas.** `InsertRow` /
   `DeleteRow` (`rowops.go`) move cells, merged ranges, row heights, hyperlinks,
   autoFilter, data-validation / conditional-formatting / table / pivot ranges,
-  chart data ranges, and picture and chart anchors; features whose whole range
-  vanishes on delete are dropped. Formula text (cell formulas, validation and
-  conditional-format formulas) is not rewritten, comment anchors in preserved
-  parts do not move, and inserting is refused when content would be pushed off
-  the last row (1048576).
+  chart data ranges, comment anchors, hidden-row/outline state, and picture
+  and chart anchors; features whose whole range vanishes on delete are
+  dropped. Formula text (cell formulas, validation and conditional-format
+  formulas) is not rewritten, and inserting is refused when content would be
+  pushed off the last row (1048576).
+- **Defined names are not resolved in formulas.** `Workbook.DefinedNames`
+  round-trips the definedNames block (raw-verbatim until edited via
+  `AddDefinedName`/`SetRefersTo`/`RemoveDefinedName`), but `CalculateFormula`
+  does not substitute names, and renaming a sheet does not rewrite names or
+  formulas that reference the old name.
 - **Formula engine follows Excel semantics within limits.** `CalculateFormula`
   returns Excel error values (`ErrDiv0` etc.) as results; they propagate
   through arithmetic, comparisons, aggregation, and cell references.
@@ -273,11 +298,17 @@ made from misleading descriptions.
   non-finite cell as a `#NUM!` error cell. Text comparisons are
   case-insensitive, numbers compare below text, COUNTIF supports `*`/`?`
   wildcards and cell-reference criteria, and VLOOKUP implements approximate
-  (default) and exact match with `#N/A` misses. Formulas longer than 8192
-  characters or nested deeper than 64 levels are rejected with a
-  `*FormulaError`. External-workbook references (`[Book.xlsx]Sheet!A1`) are
-  not supported — sheet-qualified references resolve within the same workbook
-  only, and there is no dependency graph or automatic recalculation.
+  (default) and exact match with `#N/A` misses. 53 functions are supported
+  (`formula_engine.go` + `functions_ext.go`), including table structured
+  references (`structured_refs.go`); `TEXT` supports a fixed set of 16
+  format codes. Formulas longer than 8192 characters or nested deeper than
+  64 levels are rejected with a `*FormulaError`. External-workbook
+  references (`[Book.xlsx]Sheet!A1`) are not supported — sheet-qualified
+  references resolve within the same workbook only. `Workbook.CalculateAll`
+  recalculates every formula cell in dependency order (cycles yield
+  `#VALUE!`), but recalculation is on-demand: editing a cell never triggers
+  automatic re-evaluation, and defined names are not resolved inside
+  formulas.
 - **Number formats use the 1900 date system only.** `Style.NumberFormat` accepts
   built-in and custom codes and round-trips through save/load. `TimeToSerial` /
   `SerialToTime` reject serials below 61 (1900-03-01), because Excel's 1900

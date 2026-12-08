@@ -39,11 +39,14 @@ type xmlFonts struct {
 }
 
 type xmlFont struct {
-	Name   xmlVal    `xml:"name"`
-	Size   xmlVal    `xml:"sz"`
-	Color  *xmlColor `xml:"color"`
-	Bold   *xmlEmpty `xml:"b"`
-	Italic *xmlEmpty `xml:"i"`
+	Name      xmlVal    `xml:"name"`
+	Size      xmlVal    `xml:"sz"`
+	Color     *xmlColor `xml:"color"`
+	Bold      *xmlEmpty `xml:"b"`
+	Italic    *xmlEmpty `xml:"i"`
+	U         *xmlVal   `xml:"u"`
+	Strike    *xmlEmpty `xml:"strike"`
+	VertAlign *xmlVal   `xml:"vertAlign"`
 }
 
 type xmlFills struct {
@@ -58,6 +61,7 @@ type xmlFill struct {
 type xmlPatternFill struct {
 	PatternType string    `xml:"patternType,attr"`
 	FgColor     *xmlColor `xml:"fgColor"`
+	BgColor     *xmlColor `xml:"bgColor"`
 }
 
 type xmlBorders struct {
@@ -73,7 +77,8 @@ type xmlBorder struct {
 }
 
 type xmlBorderSide struct {
-	Style string `xml:"style,attr,omitempty"`
+	Style string    `xml:"style,attr,omitempty"`
+	Color *xmlColor `xml:"color"`
 }
 
 type xmlXfs struct {
@@ -95,9 +100,12 @@ type xmlXf struct {
 }
 
 type xmlAlign struct {
-	Horizontal string `xml:"horizontal,attr,omitempty"`
-	Vertical   string `xml:"vertical,attr,omitempty"`
-	WrapText   bool   `xml:"wrapText,attr,omitempty"`
+	Horizontal   string `xml:"horizontal,attr,omitempty"`
+	Vertical     string `xml:"vertical,attr,omitempty"`
+	WrapText     bool   `xml:"wrapText,attr,omitempty"`
+	Indent       int    `xml:"indent,attr"`
+	TextRotation int    `xml:"textRotation,attr"`
+	ShrinkToFit  bool   `xml:"shrinkToFit,attr"`
 }
 
 type xmlColor struct {
@@ -130,6 +138,17 @@ func parseFonts(fonts []xmlFont) []*Font {
 		if f.Color != nil {
 			ft.Color = resolveColor(*f.Color)
 		}
+		if f.U != nil {
+			if f.U.Val != "" {
+				ft.Underline = f.U.Val
+			} else {
+				ft.Underline = "single" // schema default when <u/> is bare
+			}
+		}
+		ft.Strikeout = f.Strike != nil
+		if f.VertAlign != nil {
+			ft.VertAlign = f.VertAlign.Val
+		}
 		out[i] = ft
 	}
 	return out
@@ -145,6 +164,9 @@ func parseFills(fills []xmlFill) []*Fill {
 			if f.PatternFill.FgColor != nil {
 				fl.Color = resolveColor(*f.PatternFill.FgColor)
 			}
+			if f.PatternFill.BgColor != nil {
+				fl.BgColor = resolveColor(*f.PatternFill.BgColor)
+			}
 		}
 		out[i] = fl
 	}
@@ -152,7 +174,20 @@ func parseFills(fills []xmlFill) []*Fill {
 }
 
 // parseBorders converts the parsed <border> elements into Border objects.
+// The per-side styles and colours are kept in Sides so regeneration does
+// not flatten medium/double/dashed lines to "thin"; Border.Color mirrors
+// the first coloured side for the legacy single-colour API.
 func parseBorders(borders []xmlBorder) []*Border {
+	side := func(s *xmlBorderSide) BorderSide {
+		if s == nil {
+			return BorderSide{}
+		}
+		bs := BorderSide{Style: s.Style}
+		if s.Color != nil {
+			bs.Color = resolveColor(*s.Color)
+		}
+		return bs
+	}
 	out := make([]*Border, len(borders))
 	for i, b := range borders {
 		bd := &Border{
@@ -160,6 +195,18 @@ func parseBorders(borders []xmlBorder) []*Border {
 			Right:  hasBorderSide(b.Right),
 			Top:    hasBorderSide(b.Top),
 			Bottom: hasBorderSide(b.Bottom),
+			Sides: &BorderSides{
+				Left:   side(b.Left),
+				Right:  side(b.Right),
+				Top:    side(b.Top),
+				Bottom: side(b.Bottom),
+			},
+		}
+		for _, bs := range []BorderSide{bd.Sides.Left, bd.Sides.Right, bd.Sides.Top, bd.Sides.Bottom} {
+			if bs.Color != "" {
+				bd.Color = bs.Color
+				break
+			}
 		}
 		out[i] = bd
 	}
@@ -253,9 +300,12 @@ func loadStyles(zr *zip.Reader, wb *Workbook) ([]byte, error) {
 		}
 		if xf.Alignment != nil {
 			st.Alignment = &Alignment{
-				Horizontal: xf.Alignment.Horizontal,
-				Vertical:   xf.Alignment.Vertical,
-				WrapText:   xf.Alignment.WrapText,
+				Horizontal:   xf.Alignment.Horizontal,
+				Vertical:     xf.Alignment.Vertical,
+				WrapText:     xf.Alignment.WrapText,
+				Indent:       xf.Alignment.Indent,
+				TextRotation: xf.Alignment.TextRotation,
+				ShrinkToFit:  xf.Alignment.ShrinkToFit,
 			}
 		}
 
@@ -991,19 +1041,22 @@ type xmlChartR struct {
 }
 
 type xmlPlotArea struct {
-	BarChart     *xmlBarChart     `xml:"barChart,omitempty"`
-	LineChart    *xmlLineChart    `xml:"lineChart,omitempty"`
-	PieChart     *xmlPieChart     `xml:"pieChart,omitempty"`
-	ScatterChart *xmlScatterChart `xml:"scatterChart,omitempty"`
-	AreaChart    *xmlAreaChart    `xml:"areaChart,omitempty"`
-	CatAx        []xmlChartAxis   `xml:"catAx"`
-	ValAx        []xmlChartAxis   `xml:"valAx"`
+	BarChart      *xmlBarChart      `xml:"barChart,omitempty"`
+	LineChart     *xmlLineChart     `xml:"lineChart,omitempty"`
+	PieChart      *xmlPieChart      `xml:"pieChart,omitempty"`
+	ScatterChart  *xmlScatterChart  `xml:"scatterChart,omitempty"`
+	AreaChart     *xmlAreaChart     `xml:"areaChart,omitempty"`
+	DoughnutChart *xmlDoughnutChart `xml:"doughnutChart,omitempty"`
+	RadarChart    *xmlRadarChart    `xml:"radarChart,omitempty"`
+	CatAx         []xmlChartAxis    `xml:"catAx"`
+	ValAx         []xmlChartAxis    `xml:"valAx"`
 }
 
 type xmlBarChart struct {
 	BarDir   *xmlChartStrAttr `xml:"barDir,omitempty"`
 	Grouping *xmlChartStrAttr `xml:"grouping,omitempty"`
 	GapWidth *xmlChartIntAttr `xml:"gapWidth,omitempty"`
+	DLbls    *xmlDLbls        `xml:"dLbls,omitempty"`
 	Series   []xmlChartSeries `xml:"ser"`
 }
 
@@ -1011,21 +1064,70 @@ type xmlChartIntAttr struct {
 	Val int `xml:"val,attr"`
 }
 
+// xmlDLbls decodes the group-level data-labels block.
+type xmlDLbls struct {
+	ShowLegendKey *xmlChartBoolAttr `xml:"showLegendKey,omitempty"`
+	ShowVal       *xmlChartBoolAttr `xml:"showVal,omitempty"`
+	ShowCatName   *xmlChartBoolAttr `xml:"showCatName,omitempty"`
+	ShowSerName   *xmlChartBoolAttr `xml:"showSerName,omitempty"`
+	ShowPercent   *xmlChartBoolAttr `xml:"showPercent,omitempty"`
+}
+
+// dataLabelsFromXML rebuilds the data-labels model; nil when absent.
+func dataLabelsFromXML(d *xmlDLbls) *ChartDataLabels {
+	if d == nil {
+		return nil
+	}
+	dl := &ChartDataLabels{}
+	if d.ShowLegendKey != nil {
+		dl.ShowLegendKey = d.ShowLegendKey.Val
+	}
+	if d.ShowVal != nil {
+		dl.ShowValue = d.ShowVal.Val
+	}
+	if d.ShowCatName != nil {
+		dl.ShowCategoryName = d.ShowCatName.Val
+	}
+	if d.ShowSerName != nil {
+		dl.ShowSeriesName = d.ShowSerName.Val
+	}
+	if d.ShowPercent != nil {
+		dl.ShowPercent = d.ShowPercent.Val
+	}
+	return dl
+}
+
 type xmlLineChart struct {
+	DLbls  *xmlDLbls        `xml:"dLbls,omitempty"`
 	Series []xmlChartSeries `xml:"ser"`
 }
 
 type xmlPieChart struct {
+	DLbls  *xmlDLbls        `xml:"dLbls,omitempty"`
 	Series []xmlChartSeries `xml:"ser"`
 }
 
 type xmlAreaChart struct {
+	DLbls  *xmlDLbls        `xml:"dLbls,omitempty"`
 	Series []xmlChartSeries `xml:"ser"`
+}
+
+type xmlDoughnutChart struct {
+	DLbls    *xmlDLbls        `xml:"dLbls,omitempty"`
+	HoleSize *xmlChartIntAttr `xml:"holeSize,omitempty"`
+	Series   []xmlChartSeries `xml:"ser"`
+}
+
+type xmlRadarChart struct {
+	RadarStyle *xmlChartStrAttr `xml:"radarStyle,omitempty"`
+	DLbls      *xmlDLbls        `xml:"dLbls,omitempty"`
+	Series     []xmlChartSeries `xml:"ser"`
 }
 
 // xmlScatterChart decodes CT_ScatterChart; scatter series reference their
 // data through xVal/yVal instead of cat/val.
 type xmlScatterChart struct {
+	DLbls  *xmlDLbls          `xml:"dLbls,omitempty"`
 	Series []xmlScatterSeries `xml:"ser"`
 }
 
@@ -1165,27 +1267,50 @@ func loadCharts(zr *zip.Reader, sheetPath string) ([]*Chart, error) {
 			if pa.BarChart.GapWidth != nil {
 				chart.GapWidth = pa.BarChart.GapWidth.Val
 			}
+			chart.DataLabels = dataLabelsFromXML(pa.BarChart.DLbls)
 			for _, ser := range pa.BarChart.Series {
 				chart.Series = append(chart.Series, extractChartSeries(ser))
 			}
 		case pa.LineChart != nil:
 			chart.Type = ChartTypeLine
+			chart.DataLabels = dataLabelsFromXML(pa.LineChart.DLbls)
 			for _, ser := range pa.LineChart.Series {
 				chart.Series = append(chart.Series, extractChartSeries(ser))
 			}
 		case pa.AreaChart != nil:
 			chart.Type = ChartTypeArea
+			chart.DataLabels = dataLabelsFromXML(pa.AreaChart.DLbls)
 			for _, ser := range pa.AreaChart.Series {
 				chart.Series = append(chart.Series, extractChartSeries(ser))
 			}
 		case pa.ScatterChart != nil:
 			chart.Type = ChartTypeScatter
+			chart.DataLabels = dataLabelsFromXML(pa.ScatterChart.DLbls)
 			for _, ser := range pa.ScatterChart.Series {
 				chart.Series = append(chart.Series, extractScatterSeries(ser))
 			}
 		case pa.PieChart != nil:
 			chart.Type = ChartTypePie
+			chart.DataLabels = dataLabelsFromXML(pa.PieChart.DLbls)
 			for _, ser := range pa.PieChart.Series {
+				chart.Series = append(chart.Series, extractChartSeries(ser))
+			}
+		case pa.DoughnutChart != nil:
+			chart.Type = ChartTypeDoughnut
+			chart.DataLabels = dataLabelsFromXML(pa.DoughnutChart.DLbls)
+			if pa.DoughnutChart.HoleSize != nil {
+				chart.HoleSize = pa.DoughnutChart.HoleSize.Val
+			}
+			for _, ser := range pa.DoughnutChart.Series {
+				chart.Series = append(chart.Series, extractChartSeries(ser))
+			}
+		case pa.RadarChart != nil:
+			chart.Type = ChartTypeRadar
+			chart.DataLabels = dataLabelsFromXML(pa.RadarChart.DLbls)
+			if pa.RadarChart.RadarStyle != nil {
+				chart.RadarStyle = pa.RadarChart.RadarStyle.Val
+			}
+			for _, ser := range pa.RadarChart.Series {
 				chart.Series = append(chart.Series, extractChartSeries(ser))
 			}
 		}

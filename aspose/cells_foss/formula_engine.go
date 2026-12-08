@@ -38,11 +38,33 @@ import (
 //   - AND(condition1, condition2, ...)
 //   - OR(condition1, condition2, ...)
 //   - NOT(condition)
+//   - SUMIF(range, criteria[, sum_range])
+//   - COUNTIFS(range1, criteria1, ...) / SUMIFS(sum_range, range1, criteria1, ...)
+//   - AVERAGEIF(range, criteria[, average_range]) / AVERAGEIFS(...)
+//   - MAXIFS(max_range, range1, criteria1, ...) / MINIFS(...)
+//   - IFERROR(value, fallback) / IFNA(value, fallback)
+//   - IFS(condition1, value1, ...) — no true condition yields #N/A
+//   - INT(number) / MOD(number, divisor) — MOD takes the divisor's sign
+//   - SUMPRODUCT(array1, array2, ...) — dimension mismatch yields #VALUE!
+//   - TRIM / SUBSTITUTE / FIND / SEARCH / REPT / VALUE / EXACT / CONCATENATE
+//   - DATE / YEAR / MONTH / DAY / HOUR / MINUTE / SECOND / TODAY / NOW
+//     (1900 date system; serials below 61 are rejected as #NUM!)
+//   - TEXT(value, format_code) — a fixed set of format codes is supported
+//     (General, 0, 0.0, 0.00, #,##0, #,##0.00, 0%, 0.00%, $#,##0,
+//     $#,##0.00, yyyy-mm-dd, mm-dd-yy, h:mm AM/PM, h:mm, mm:ss, [h]:mm:ss);
+//     unsupported codes are rejected with a *FormulaError
 //
 // References may be single cells ("A1"), ranges ("A1:A10" / "A1:C1"), or
 // comma-separated combinations of both.  Numeric and string literals may be
 // used anywhere a reference is accepted.  Non-numeric cells are silently
 // ignored.  Empty ranges produce an error.
+//
+// Table structured references resolve against the tables of the workbook
+// the worksheet belongs to: TableName[Column] (data body),
+// TableName[[#Headers],[Column]], TableName[[#Data],[Column]] and
+// TableName[[#All],[Column]], with case-insensitive table and column
+// names. They are accepted wherever a range is, e.g. SUM(Sales[Amount]).
+// Unknown tables or columns are reported as *FormulaError.
 //
 // Formulas that are not a single function call are evaluated as arithmetic
 // expressions, e.g. "1+1", "A1*2", "SUM(A1:A3)+10", "(A1+A2)/2", "-B3".
@@ -228,6 +250,12 @@ func calculateFormula(formula string, ws *Worksheet) (interface{}, error) {
 		return notFunc(args, ws)
 	}
 
+	// Extended library (functions_ext.go): criteria aggregation, logic,
+	// math, text and date/time functions with raw (lazily evaluated) args.
+	if impl, ok := extFunctions[funcName]; ok {
+		return impl(args, ws)
+	}
+
 	// For numeric aggregation functions, expand all arguments to float64
 	// values. Arguments may be ranges, cell references, literals, arithmetic
 	// expressions, or nested function calls; non-numeric values are skipped.
@@ -380,22 +408,17 @@ func rangeCells(ws *Worksheet, sCol, sRow, eCol, eRow int) []*Cell {
 	return out
 }
 
-// resolveRange expands a range like "A1:A5" or "A1:C1" into the numeric
-// values of every populated cell in the rectangular region. Empty and
-// non-numeric cells are skipped; an ErrorValue in the range is returned as
-// an error so callers can propagate it.
+// resolveRange expands a range like "A1:A5" or "A1:C1" (or a structured
+// reference) into the numeric values of every populated cell in the region.
+// Empty and non-numeric cells are skipped; an ErrorValue in the range is
+// returned as an error so callers can propagate it.
 func resolveRange(rng string, ws *Worksheet) ([]float64, error) {
-	target, rest, err := resolveSheetRef(rng, ws)
+	cells, err := resolveRangeRaw(rng, ws)
 	if err != nil {
 		return nil, err
 	}
-	sCol, sRow, eCol, eRow, err := rangeBounds(rest)
-	if err != nil {
-		return nil, err
-	}
-
 	var values []float64
-	for _, cell := range rangeCells(target, sCol, sRow, eCol, eRow) {
+	for _, cell := range cells {
 		if fe, ok := cell.Value.(ErrorValue); ok {
 			return nil, fe // error values propagate through aggregation
 		}
@@ -543,10 +566,13 @@ func min(vals []float64) float64 {
 // ---------------------------------------------------------------------------
 
 // splitFormulaArgs splits on commas at parenthesis depth zero, ignoring
-// commas inside double-quoted string literals ("" is an escaped quote).
+// commas inside double-quoted string literals ("" is an escaped quote) and
+// inside square brackets, so structured references like
+// Table[[#All],[Column]] stay in one piece.
 func splitFormulaArgs(s string) []string {
 	var args []string
 	depth := 0
+	brackets := 0
 	start := 0
 	inQuote := false
 	for i := 0; i < len(s); i++ {
@@ -568,8 +594,14 @@ func splitFormulaArgs(s string) []string {
 			depth++
 		case ')':
 			depth--
+		case '[':
+			brackets++
+		case ']':
+			if brackets > 0 {
+				brackets--
+			}
 		case ',':
-			if depth == 0 {
+			if depth == 0 && brackets == 0 {
 				args = append(args, s[start:i])
 				start = i + 1
 			}
@@ -646,9 +678,13 @@ func isFuncName(s string) bool {
 }
 
 // isRangeArg reports whether arg is a plain range reference like "A1:C10",
-// optionally sheet-qualified ("Sheet2!A1:C10") — no double-quoted text, no
-// nested calls, no arithmetic.
+// optionally sheet-qualified ("Sheet2!A1:C10"), or a table structured
+// reference like "Sales[Amount]" — no double-quoted text, no nested calls,
+// no arithmetic.
 func isRangeArg(arg string) bool {
+	if _, ok := parseStructuredRef(arg); ok {
+		return true
+	}
 	if _, rest, has := stripSheetPrefix(arg); has {
 		arg = rest
 	}
@@ -926,6 +962,15 @@ func evaluateValue(expr string, ws *Worksheet) (interface{}, error) {
 			return nil, err
 		}
 		return evaluateValue(rest, target)
+	}
+
+	// Table structured reference: a single-cell reference resolves to its
+	// value; a multi-cell one has no scalar meaning (like a plain range).
+	if sr, isRef, err := resolveStructuredRefArg(expr, ws); isRef {
+		if err != nil {
+			return nil, err
+		}
+		return structRefValue(sr, expr)
 	}
 
 	cell, err := ws.Cells().Get(expr)
@@ -1335,6 +1380,24 @@ func (p *exprParser) parseIdentifier() (interface{}, error) {
 		return CalculateFormula(call, p.ws)
 	}
 
+	// Structured reference: TableName[...] directly after the name.
+	if p.pos < len(p.src) && p.src[p.pos] == '[' {
+		end, ok := matchBracketEnd(p.src, p.pos)
+		if !ok {
+			return nil, fmt.Errorf("formula: unbalanced brackets in %s[", name)
+		}
+		ref := p.src[start:end]
+		p.pos = end
+		sr, isRef, err := resolveStructuredRefArg(ref, p.ws)
+		if err != nil {
+			return nil, err
+		}
+		if !isRef {
+			return nil, fmt.Errorf("formula: invalid table reference %q", ref)
+		}
+		return structRefValue(sr, ref)
+	}
+
 	switch strings.ToUpper(name) {
 	case "TRUE":
 		return true, nil
@@ -1563,15 +1626,7 @@ func countIfFunc(args []string, ws *Worksheet) (interface{}, error) {
 	}
 
 	rangeRef := strings.TrimSpace(args[0])
-	criteria := strings.TrimSpace(args[1])
-
-	// A fully quoted criteria is a text literal ("" is an escaped quote).
-	if len(criteria) >= 2 && criteria[0] == '"' && isSingleQuotedLiteral(criteria) {
-		criteria = unquoteFormulaString(criteria)
-	} else if len(criteria) >= 2 && criteria[0] == '"' && criteria[len(criteria)-1] == '"' {
-		// A quoted comparison like ">5" keeps its operator outside the quotes.
-		criteria = criteria[1 : len(criteria)-1]
-	}
+	criteria := normalizeCriteriaText(args[1])
 
 	// Get all cells in range
 	cells, err := resolveRangeRaw(rangeRef, ws)
@@ -1755,11 +1810,7 @@ func vlookupFunc(args []string, ws *Worksheet) (interface{}, error) {
 		return fe, nil
 	}
 
-	target, rest, err := resolveSheetRef(strings.TrimSpace(args[1]), ws)
-	if err != nil {
-		return nil, fmt.Errorf("formula: %w", err)
-	}
-	sCol, sRow, eCol, eRow, err := rangeBounds(rest)
+	target, sCol, sRow, eCol, eRow, err := resolveRangeBoundsArg(strings.TrimSpace(args[1]), ws)
 	if err != nil {
 		return nil, fmt.Errorf("formula: %w", err)
 	}
@@ -1833,9 +1884,16 @@ func vlookupFunc(args []string, ws *Worksheet) (interface{}, error) {
 	return targetCell.Value, nil
 }
 
-// resolveRangeRaw returns the raw Cell objects in a range (not just numeric
-// values), in column-major order. Missing cells are skipped.
+// resolveRangeRaw returns the raw Cell objects in a range or structured
+// reference (not just numeric values), in column-major order. Missing cells
+// are skipped.
 func resolveRangeRaw(rng string, ws *Worksheet) ([]*Cell, error) {
+	if sr, isRef, err := resolveStructuredRefArg(rng, ws); isRef {
+		if err != nil {
+			return nil, err
+		}
+		return sr.cells, nil
+	}
 	target, rest, err := resolveSheetRef(rng, ws)
 	if err != nil {
 		return nil, err

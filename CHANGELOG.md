@@ -9,6 +9,107 @@ Releases before 26.11 predate this file; see the
 [commit history](https://github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/commits/main)
 for earlier changes.
 
+## [Unreleased]
+
+### Added
+
+- **Cell comments (notes).** `Worksheet.AddComment` / `GetComment` /
+  `RemoveComment` and `ws.Comments`; comment parts and their `vmlDrawing`
+  companions round-trip — untouched ones verbatim, edited ones regenerated
+  (`comments.go`). Row operations shift comment anchors.
+- **Defined names.** `Workbook.DefinedNames` with `AddDefinedName` /
+  `GetDefinedName` / `RemoveDefinedName`, Excel naming rules enforced,
+  workbook-wide and sheet-scoped (`LocalSheet`) names, loaded entries
+  re-saved verbatim until edited (`defined_names.go`).
+- **Page layout & protection models.** `PageSetup`, `PageMargins`,
+  `PrintOptions`, `SheetProtection` (+ `NewSheetProtection` with Excel's
+  defaults), readable on every loaded sheet and regenerated from the model
+  after `Set*` edits (`pagesetup.go`).
+- **Hidden rows/columns and outline grouping.** `SetRowHidden`,
+  `SetColumnHidden`, `SetRowOutlineLevel`, `SetColumnOutlineLevel`; state
+  round-trips and shifts with row operations.
+- **Extended style model.** `Font.Underline`/`Strikeout`/`VertAlign`,
+  `Alignment.Indent`/`TextRotation`/`ShrinkToFit`, `Fill.BgColor`, and
+  per-side `Border.Sides` (line style + colour) — created, saved, and
+  parsed back.
+- **Charts:** doughnut (`HoleSize`) and radar (`RadarStyle`) types;
+  chart-level `DataLabels`; bar `BarDir`/`Grouping`/`GapWidth` round-trip;
+  drawing display name loads into `Chart.Name`.
+- **Tables:** `Table.Columns` and `TotalsRowCount`; column names are
+  derived from header cells (Excel's invariant); `StyleName` round-trips.
+- **Pivot tables:** `PivotTable.SourceSheet` preserves cross-sheet sources.
+- **Data validation:** `ShowInputMessage`, `PromptTitle`, `Prompt`,
+  `ShowDropDown`, `IMEMode`.
+- **Worksheets:** `Workbook.RenameWorksheet` with Excel's naming rules.
+- **Fuzz targets** (`FuzzLoadFrom`, `FuzzLoadFromWithPassword`,
+  `FuzzCalculateFormula`) and schema-sanity checks in
+  `verify/check_open_xlsx.go` (cell-ref canonicity, finite numerics, CF
+  priorities, rgb hex form, DV types).
+- **Formula engine, Tier 2** (`recalc.go`, `functions_ext.go`,
+  `structured_refs.go`):
+  - `Workbook.CalculateAll` / `Worksheet.CalculateSheet` — dependency-ordered
+    recalculation of every formula cell with deterministic tie-breaking,
+    cross-sheet ordering, and cycle detection (cycle participants and their
+    dependents receive `#VALUE!`); cached results persist on save, and a
+    no-op recalculation keeps the round-trip byte-identical.
+  - 31 additional functions (53 total): `SUMIF`, `SUMIFS`, `COUNTIFS`,
+    `AVERAGEIF`, `AVERAGEIFS`, `MAXIFS`, `MINIFS`, `IFERROR`, `IFNA`, `IFS`,
+    `INT`, `MOD`, `SUMPRODUCT`, `TRIM`, `SUBSTITUTE`, `FIND`, `SEARCH`,
+    `REPT`, `VALUE`, `EXACT`, `CONCATENATE`, `TEXT` (16 format codes),
+    `DATE`, `TODAY`, `NOW`, `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`,
+    `SECOND`.
+  - Table structured references in formulas: `Table[Column]`,
+    `Table[[#Headers],[Column]]`, `Table[[#Data],[Column]]`,
+    `Table[[#Totals],[Column]]`, `Table[[#All],[Column]]`, and section-only
+    forms — workbook-scoped, case-insensitive, usable inside any function or
+    arithmetic expression.
+
+### Fixed
+
+Comprehensive audit follow-up (38 findings), including:
+
+- Loading real-Excel files no longer fails on `vmlDrawing` relationships,
+  `customWidth="true"`-style ST_Boolean attributes, theme/indexed colours,
+  or non-canonical sheet part names; feature parts attach to the correct
+  sheet.
+- Shared (`t="shared"`) and array formulas survive regeneration; string
+  formula results stay `t="str"`; rich-text shared strings, definedNames,
+  bookViews, calcPr, custom numFmt ids, and unmodeled styles/sheet parts
+  (comments, pageSetup, protection, printerSettings) are preserved
+  byte-for-byte across edits.
+- `Cells()` validates and normalizes A1 references (`InvalidRefError`
+  instead of corrupt sheet XML); rows/cells without `r` attributes load
+  with implicit positions; NaN/±Inf cells save as `#NUM!` error cells.
+- Formula engine aligned with Excel: bounded range iteration and
+  length/nesting limits (no more hangs), VLOOKUP approximate match and
+  cross-sheet ranges with `#N/A` misses, error propagation through
+  aggregation, case-insensitive comparisons with Excel type ordering,
+  COUNTIF wildcards and cell-reference criteria, decimal-exact `ROUND`,
+  quote-aware conditions, top-level comparison operators, `FormulaError`
+  actually constructed.
+- Conditional formatting: spec-compliant double `<formula>` for between
+  rules (legacy `<formula2>` still read), unique priorities ≥ 1 assigned
+  automatically, no invalid `<sz val="0"/>` in DXF, dxf blocks no longer
+  grow on repeated saves.
+- Encryption hardening: no panic on truncated CFB input, `spinCount` and
+  `keyBits` bounds (DoS), spec-valid CFB directory colouring, SHA-1 agile
+  integrity support, verifier salt handling.
+- Streaming reader: implicit row/cell positions, shared-string bounds
+  errors; CSV: ragged-row imports, finite-only type inference; complete
+  built-in number-format id table; `SerialToTime` overflow guards.
+- Tables and pivot caches no longer collide with preserved parts (ids and
+  cacheIds seeded); pictures keep their real format (magic-byte sniffing)
+  and recover twoCellAnchor sizes; `readZipFile` worst-case quadratic scan
+  removed from the save path.
+
+### Changed
+
+- `AddTable` returns nil (adds nothing) for malformed or overlapping
+  ranges; `AddChart` rejects unsupported types; `AddDataValidation`
+  rejects unknown types.
+- Regenerated styles.xml re-emits loaded table entries verbatim and appends
+  model-built entries, so unmodeled formatting survives edits.
+
 ## [26.11] — 2026-11-12
 
 ### Added

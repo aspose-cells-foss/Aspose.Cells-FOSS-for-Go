@@ -63,12 +63,84 @@ type outDxf struct {
 // overrides may be written — an unconditional <sz val="0"/> violates
 // ST_FontSize (minExclusive 0).
 type outFont struct {
-	XMLName xml.Name  `xml:"font"`
-	Sz      *outVal   `xml:"sz,omitempty"`
-	Name    *outVal   `xml:"name,omitempty"`
-	Color   *outColor `xml:"color,omitempty"`
-	B       *outEmpty `xml:"b,omitempty"`
-	I       *outEmpty `xml:"i,omitempty"`
+	XMLName   xml.Name  `xml:"font"`
+	Sz        *outVal   `xml:"sz,omitempty"`
+	Name      *outVal   `xml:"name,omitempty"`
+	Color     *outColor `xml:"color,omitempty"`
+	B         *outEmpty `xml:"b,omitempty"`
+	I         *outEmpty `xml:"i,omitempty"`
+	U         *outVal   `xml:"u,omitempty"`
+	Strike    *outEmpty `xml:"strike,omitempty"`
+	VertAlign *outVal   `xml:"vertAlign,omitempty"`
+}
+
+// borderHasEdges reports whether any edge of the border carries a visible
+// rule, honoring the per-side Sides model when present.
+func borderHasEdges(b *Border) bool {
+	if b == nil {
+		return false
+	}
+	if b.Sides != nil {
+		return b.Sides.Left.Style != "" || b.Sides.Right.Style != "" ||
+			b.Sides.Top.Style != "" || b.Sides.Bottom.Style != ""
+	}
+	return b.Top || b.Bottom || b.Left || b.Right
+}
+
+// borderOut renders a border's four edges. Per-side Sides entries take
+// precedence; with the legacy booleans each enabled side becomes a thin
+// rule colored with Border.Color.
+func borderOut(b *Border) *outBorder {
+	side := func(on bool, s BorderSide) *outBorderSide {
+		if b.Sides != nil {
+			out := &outBorderSide{Style: s.Style}
+			if s.Color != "" {
+				out.Color = newOutColor(s.Color)
+			}
+			return out
+		}
+		if on {
+			out := &outBorderSide{Style: "thin"}
+			if b.Color != "" {
+				out.Color = newOutColor(b.Color)
+			}
+			return out
+		}
+		return &outBorderSide{}
+	}
+	var ls, rs, ts, bs BorderSide
+	if b.Sides != nil {
+		ls, rs, ts, bs = b.Sides.Left, b.Sides.Right, b.Sides.Top, b.Sides.Bottom
+	}
+	return &outBorder{
+		Left:   side(b.Left, ls),
+		Right:  side(b.Right, rs),
+		Top:    side(b.Top, ts),
+		Bottom: side(b.Bottom, bs),
+	}
+}
+
+// fontProps applies the modeled font properties beyond sz/name/color that
+// both the styles font table and DXF fonts share.
+func fontProps(dst *outFont, f *Font) {
+	if f.Bold {
+		dst.B = &outEmpty{}
+	}
+	if f.Italic {
+		dst.I = &outEmpty{}
+	}
+	if f.Underline != "" {
+		dst.U = &outVal{Val: f.Underline}
+	}
+	if f.Strikeout {
+		dst.Strike = &outEmpty{}
+	}
+	if f.VertAlign != "" {
+		dst.VertAlign = &outVal{Val: f.VertAlign}
+	}
+	if f.Color != "" && f.Color != "FF000000" {
+		dst.Color = newOutColor(f.Color)
+	}
 }
 
 type outFill struct {
@@ -79,6 +151,7 @@ type outFill struct {
 type outPatternFill struct {
 	PatternType string    `xml:"patternType,attr"`
 	FgColor     *outColor `xml:"fgColor,omitempty"`
+	BgColor     *outColor `xml:"bgColor,omitempty"`
 }
 
 type outBorder struct {
@@ -90,7 +163,8 @@ type outBorder struct {
 }
 
 type outBorderSide struct {
-	Style string `xml:"style,attr,omitempty"`
+	Style string    `xml:"style,attr,omitempty"`
+	Color *outColor `xml:"color,omitempty"`
 }
 
 type outXf struct {
@@ -109,9 +183,37 @@ type outXf struct {
 }
 
 type outAlign struct {
-	Horizontal string `xml:"horizontal,attr,omitempty"`
-	Vertical   string `xml:"vertical,attr,omitempty"`
-	WrapText   string `xml:"wrapText,attr,omitempty"`
+	Horizontal   string `xml:"horizontal,attr,omitempty"`
+	Vertical     string `xml:"vertical,attr,omitempty"`
+	WrapText     string `xml:"wrapText,attr,omitempty"`
+	Indent       int    `xml:"indent,attr,omitempty"`
+	TextRotation int    `xml:"textRotation,attr,omitempty"`
+	ShrinkToFit  string `xml:"shrinkToFit,attr,omitempty"`
+}
+
+// alignmentProps fills the outAlign attributes shared by cellXfs and DXF
+// alignments, reporting whether anything is set at all.
+func alignmentProps(a *Alignment) (*outAlign, bool) {
+	if a == nil {
+		return nil, false
+	}
+	if a.Horizontal == "" && a.Vertical == "" && !a.WrapText &&
+		a.Indent == 0 && a.TextRotation == 0 && !a.ShrinkToFit {
+		return nil, false
+	}
+	oa := &outAlign{
+		Horizontal:   a.Horizontal,
+		Vertical:     a.Vertical,
+		Indent:       a.Indent,
+		TextRotation: a.TextRotation,
+	}
+	if a.WrapText {
+		oa.WrapText = "1"
+	}
+	if a.ShrinkToFit {
+		oa.ShrinkToFit = "1"
+	}
+	return oa, true
 }
 
 type outVal struct {
@@ -201,15 +303,7 @@ func generateStylesXML(wb *Workbook) (string, error) {
 			Sz:   &outVal{Val: strconv.FormatFloat(st.Font.Size, 'f', -1, 64)},
 			Name: &outVal{Val: st.Font.Name},
 		}
-		if st.Font.Bold {
-			f.B = &outEmpty{}
-		}
-		if st.Font.Italic {
-			f.I = &outEmpty{}
-		}
-		if st.Font.Color != "" && st.Font.Color != "FF000000" {
-			f.Color = newOutColor(st.Font.Color)
-		}
+		fontProps(&f, st.Font)
 		freshFonts = append(freshFonts, f)
 	}
 	if len(wb.fontsRaw) == 0 && len(freshFonts) == 0 {
@@ -248,6 +342,9 @@ func generateStylesXML(wb *Workbook) (string, error) {
 		if st.Fill.Color != "" {
 			fl.PatternFill.FgColor = newOutColor(st.Fill.Color)
 		}
+		if st.Fill.BgColor != "" {
+			fl.PatternFill.BgColor = newOutColor(st.Fill.BgColor)
+		}
 		freshFills = append(freshFills, fl)
 	}
 
@@ -273,18 +370,7 @@ func generateStylesXML(wb *Workbook) (string, error) {
 			continue
 		}
 		borderIndex[k] = len(wb.bordersRaw) + len(freshBorders)
-		side := func(on bool) *outBorderSide {
-			if on {
-				return &outBorderSide{Style: "thin"}
-			}
-			return &outBorderSide{}
-		}
-		freshBorders = append(freshBorders, outBorder{
-			Left:   side(st.Border.Left),
-			Right:  side(st.Border.Right),
-			Top:    side(st.Border.Top),
-			Bottom: side(st.Border.Bottom),
-		})
+		freshBorders = append(freshBorders, *borderOut(st.Border))
 	}
 
 	// ---- cellXfs: cached raw entries, then model-built entries ----
@@ -320,15 +406,8 @@ func generateStylesXML(wb *Workbook) (string, error) {
 		}
 
 		// Alignment.
-		if st.Alignment != nil && (st.Alignment.Horizontal != "" || st.Alignment.Vertical != "" || st.Alignment.WrapText) {
+		if align, ok := alignmentProps(st.Alignment); ok {
 			xf.ApplyAlignment = 1
-			align := &outAlign{
-				Horizontal: st.Alignment.Horizontal,
-				Vertical:   st.Alignment.Vertical,
-			}
-			if st.Alignment.WrapText {
-				align.WrapText = "1"
-			}
 			xf.Alignment = align
 		}
 
@@ -461,14 +540,17 @@ func fontKey(f *Font) string {
 		strconv.FormatFloat(f.Size, 'f', -1, 64) + "|" +
 		strconv.FormatBool(f.Bold) + "|" +
 		strconv.FormatBool(f.Italic) + "|" +
-		f.Color
+		f.Color + "|" +
+		f.Underline + "|" +
+		strconv.FormatBool(f.Strikeout) + "|" +
+		f.VertAlign
 }
 
 func fillKey(f *Fill) string {
 	if f == nil {
 		return ""
 	}
-	return "L:" + f.Type + "|" + f.Color
+	return "L:" + f.Type + "|" + f.Color + "|" + f.BgColor
 }
 
 func borderKey(b *Border) string {
@@ -489,7 +571,14 @@ func borderKey(b *Border) string {
 		parts = append(parts, "R")
 	}
 	sort.Strings(parts)
-	return parts[0] + ":" + joinSorted(parts[1:]) + "|" + b.Color
+	key := parts[0] + ":" + joinSorted(parts[1:]) + "|" + b.Color
+	if b.Sides != nil {
+		key += "|" + b.Sides.Left.Style + ":" + b.Sides.Left.Color +
+			";" + b.Sides.Right.Style + ":" + b.Sides.Right.Color +
+			";" + b.Sides.Top.Style + ":" + b.Sides.Top.Color +
+			";" + b.Sides.Bottom.Style + ":" + b.Sides.Bottom.Color
+	}
+	return key
 }
 
 func joinSorted(ss []string) string {
@@ -565,15 +654,7 @@ func buildDxfTable(worksheets []*Worksheet, base int, numFmts *numFmtAllocator) 
 					if rule.Style.Font.Name != "" {
 						font.Name = &outVal{Val: rule.Style.Font.Name}
 					}
-					if rule.Style.Font.Bold {
-						font.B = &outEmpty{}
-					}
-					if rule.Style.Font.Italic {
-						font.I = &outEmpty{}
-					}
-					if rule.Style.Font.Color != "" && rule.Style.Font.Color != "FF000000" {
-						font.Color = newOutColor(rule.Style.Font.Color)
-					}
+					fontProps(font, rule.Style.Font)
 					dxf.Font = font
 				}
 
@@ -588,44 +669,19 @@ func buildDxfTable(worksheets []*Worksheet, base int, numFmts *numFmtAllocator) 
 					if rule.Style.Fill.Color != "" {
 						fill.PatternFill.FgColor = newOutColor(rule.Style.Fill.Color)
 					}
+					if rule.Style.Fill.BgColor != "" {
+						fill.PatternFill.BgColor = newOutColor(rule.Style.Fill.BgColor)
+					}
 					dxf.Fill = fill
 				}
 
 				// Border
-				if rule.Style.Border != nil && (rule.Style.Border.Top || rule.Style.Border.Bottom || rule.Style.Border.Left || rule.Style.Border.Right) {
-					border := &outBorder{}
-					if rule.Style.Border.Left {
-						border.Left = &outBorderSide{Style: "thin"}
-					} else {
-						border.Left = &outBorderSide{}
-					}
-					if rule.Style.Border.Right {
-						border.Right = &outBorderSide{Style: "thin"}
-					} else {
-						border.Right = &outBorderSide{}
-					}
-					if rule.Style.Border.Top {
-						border.Top = &outBorderSide{Style: "thin"}
-					} else {
-						border.Top = &outBorderSide{}
-					}
-					if rule.Style.Border.Bottom {
-						border.Bottom = &outBorderSide{Style: "thin"}
-					} else {
-						border.Bottom = &outBorderSide{}
-					}
-					dxf.Border = border
+				if rule.Style.Border != nil && borderHasEdges(rule.Style.Border) {
+					dxf.Border = borderOut(rule.Style.Border)
 				}
 
 				// Alignment
-				if rule.Style.Alignment != nil && (rule.Style.Alignment.Horizontal != "" || rule.Style.Alignment.Vertical != "" || rule.Style.Alignment.WrapText) {
-					align := &outAlign{
-						Horizontal: rule.Style.Alignment.Horizontal,
-						Vertical:   rule.Style.Alignment.Vertical,
-					}
-					if rule.Style.Alignment.WrapText {
-						align.WrapText = "1"
-					}
+				if align, ok := alignmentProps(rule.Style.Alignment); ok {
 					dxf.Alignment = align
 				}
 
@@ -1515,6 +1571,7 @@ func generateChartXML(chart *Chart, sheetName string) (string, error) {
 		fmt.Fprintf(&b, "        <c:barDir val=\"%s\"/>\n", xmlEscape(barDir))
 		fmt.Fprintf(&b, "        <c:grouping val=\"%s\"/>\n", xmlEscape(grouping))
 		writeChartSeries(&b, chart, sheetName, false, len(chart.Series))
+		writeDataLabels(&b, chart.DataLabels)
 		if chart.GapWidth > 0 {
 			fmt.Fprintf(&b, "        <c:gapWidth val=\"%d\"/>\n", chart.GapWidth)
 		}
@@ -1526,6 +1583,7 @@ func generateChartXML(chart *Chart, sheetName string) (string, error) {
 		b.WriteString(`      <c:lineChart>` + "\n")
 		b.WriteString(`        <c:grouping val="standard"/>` + "\n")
 		writeChartSeries(&b, chart, sheetName, false, len(chart.Series))
+		writeDataLabels(&b, chart.DataLabels)
 		writeChartAxisIDs(&b)
 		b.WriteString(`      </c:lineChart>` + "\n")
 		writeChartAxis(&b, "catAx", chartCatAxisID, chartValAxisID, "b", chart.XAxis)
@@ -1534,6 +1592,7 @@ func generateChartXML(chart *Chart, sheetName string) (string, error) {
 		b.WriteString(`      <c:areaChart>` + "\n")
 		b.WriteString(`        <c:grouping val="standard"/>` + "\n")
 		writeChartSeries(&b, chart, sheetName, false, len(chart.Series))
+		writeDataLabels(&b, chart.DataLabels)
 		writeChartAxisIDs(&b)
 		b.WriteString(`      </c:areaChart>` + "\n")
 		writeChartAxis(&b, "catAx", chartCatAxisID, chartValAxisID, "b", chart.XAxis)
@@ -1542,6 +1601,7 @@ func generateChartXML(chart *Chart, sheetName string) (string, error) {
 		b.WriteString(`      <c:scatterChart>` + "\n")
 		b.WriteString(`        <c:scatterStyle val="lineMarker"/>` + "\n")
 		writeChartSeries(&b, chart, sheetName, true, len(chart.Series))
+		writeDataLabels(&b, chart.DataLabels)
 		writeChartAxisIDs(&b)
 		b.WriteString(`      </c:scatterChart>` + "\n")
 		// Scatter plots both axes as value axes (CT_ScatterChart).
@@ -1550,7 +1610,35 @@ func generateChartXML(chart *Chart, sheetName string) (string, error) {
 	case ChartTypePie:
 		b.WriteString(`      <c:pieChart>` + "\n")
 		writeChartSeries(&b, chart, sheetName, false, len(chart.Series))
+		writeDataLabels(&b, chart.DataLabels)
 		b.WriteString(`      </c:pieChart>` + "\n")
+	case ChartTypeDoughnut:
+		b.WriteString(`      <c:doughnutChart>` + "\n")
+		b.WriteString(`        <c:varyColors val="0"/>` + "\n")
+		writeChartSeries(&b, chart, sheetName, false, len(chart.Series))
+		writeDataLabels(&b, chart.DataLabels)
+		hole := chart.HoleSize
+		if hole <= 0 {
+			hole = 75 // Excel's default hole size
+		}
+		fmt.Fprintf(&b, "        <c:holeSize val=\"%d\"/>\n", hole)
+		b.WriteString(`      </c:doughnutChart>` + "\n")
+	case ChartTypeRadar:
+		style := chart.RadarStyle
+		switch style {
+		case "marker", "filled":
+		default:
+			style = "standard"
+		}
+		b.WriteString(`      <c:radarChart>` + "\n")
+		fmt.Fprintf(&b, "        <c:radarStyle val=\"%s\"/>\n", style)
+		b.WriteString(`        <c:varyColors val="0"/>` + "\n")
+		writeChartSeries(&b, chart, sheetName, false, len(chart.Series))
+		writeDataLabels(&b, chart.DataLabels)
+		writeChartAxisIDs(&b)
+		b.WriteString(`      </c:radarChart>` + "\n")
+		writeChartAxis(&b, "catAx", chartCatAxisID, chartValAxisID, "b", chart.XAxis)
+		writeChartAxis(&b, "valAx", chartValAxisID, chartCatAxisID, "l", chart.YAxis)
 	default:
 		return "", fmt.Errorf("cells_foss: unsupported chart type %q", chart.Type)
 	}
@@ -1572,9 +1660,27 @@ func chartTitleXML(title string) string {
 	return fmt.Sprintf(`<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>%s</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>`, xmlEscape(title))
 }
 
+// writeDataLabels emits the group-level c:dLbls block (CT_DLbls child
+// order: showLegendKey, showVal, showCatName, showSerName, showPercent,
+// showBubbleSize). It sits after the series and before the group's
+// trailing elements.
+func writeDataLabels(b *strings.Builder, dl *ChartDataLabels) {
+	if dl == nil {
+		return
+	}
+	v := func(on bool) string {
+		if on {
+			return "1"
+		}
+		return "0"
+	}
+	fmt.Fprintf(b, "        <c:dLbls><c:showLegendKey val=\"%s\"/><c:showVal val=\"%s\"/><c:showCatName val=\"%s\"/><c:showSerName val=\"%s\"/><c:showPercent val=\"%s\"/><c:showBubbleSize val=\"0\"/></c:dLbls>\n",
+		v(dl.ShowLegendKey), v(dl.ShowValue), v(dl.ShowCategoryName), v(dl.ShowSeriesName), v(dl.ShowPercent))
+}
+
 // writeChartAxisIDs appends the <c:axId> pair required at the end of every
 // cartesian chart group (CT_BarChart, CT_LineChart, CT_AreaChart,
-// CT_ScatterChart).
+// CT_ScatterChart, CT_RadarChart).
 func writeChartAxisIDs(b *strings.Builder) {
 	fmt.Fprintf(b, "        <c:axId val=\"%s\"/>\n", chartCatAxisID)
 	fmt.Fprintf(b, "        <c:axId val=\"%s\"/>\n", chartValAxisID)

@@ -59,7 +59,11 @@ type outPivotCacheRef struct {
 // declaration order. The raw-string fields carry unmodeled elements cached
 // verbatim from the loaded sheet.
 type outWorksheet struct {
-	XMLName               xml.Name                   `xml:"http://schemas.openxmlformats.org/spreadsheetml/2006/main worksheet"`
+	XMLName xml.Name `xml:"http://schemas.openxmlformats.org/spreadsheetml/2006/main worksheet"`
+	// R declares the relationship namespace on the root element: cached
+	// raw elements (pageSetup, legacyDrawing) carry r:id attributes whose
+	// prefix must resolve even when the sheet has no drawing or hyperlinks.
+	R                     string                     `xml:"xmlns:r,attr"`
 	SheetViews            *outSheetViews             `xml:"sheetViews,omitempty"`
 	Cols                  *outCols                   `xml:"cols,omitempty"`
 	SheetData             outSheetData               `xml:"sheetData"`
@@ -101,10 +105,12 @@ type outCols struct {
 }
 
 type outCol struct {
-	Min         int     `xml:"min,attr"`
-	Max         int     `xml:"max,attr"`
-	Width       float64 `xml:"width,attr"`
-	CustomWidth int     `xml:"customWidth,attr,omitempty"`
+	Min          int     `xml:"min,attr"`
+	Max          int     `xml:"max,attr"`
+	Width        float64 `xml:"width,attr,omitempty"`
+	CustomWidth  int     `xml:"customWidth,attr,omitempty"`
+	Hidden       int     `xml:"hidden,attr,omitempty"`
+	OutlineLevel int     `xml:"outlineLevel,attr,omitempty"`
 }
 
 type outMergeCells struct {
@@ -136,6 +142,8 @@ type outRow struct {
 	R            int       `xml:"r,attr"`
 	Ht           float64   `xml:"ht,attr,omitempty"`
 	CustomHeight int       `xml:"customHeight,attr,omitempty"`
+	Hidden       int       `xml:"hidden,attr,omitempty"`
+	OutlineLevel int       `xml:"outlineLevel,attr,omitempty"`
 	Cells        []outCell `xml:"c"`
 }
 
@@ -211,7 +219,12 @@ const (
 	ctPivotCacheDefn    = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"
 	ctPivotCacheRecords = "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"
 	ctWorkbookMacro     = "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
+	ctComments          = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"
+	ctVMLDrawing        = "application/vnd.openxmlformats-officedocument.vmlDrawing"
 	ctVBAProject        = "application/vnd.ms-office.vbaProject"
+
+	relTypeComments   = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+	relTypeVMLDrawing = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing"
 )
 
 // relTypeVBAProject relates workbook.xml to xl/vbaProject.bin.
@@ -812,18 +825,53 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 			pivotCaches = append(pivotCaches, workbookPivotCache{cacheID: cacheID, defPath: defPath})
 		}
 
+		// Comments edited through the API regenerate the comments part and
+		// its vmlDrawing companion instead of preserving the loaded ones.
+		var regenCommentsXML, regenVML, commentsTarget, vmlTarget string
+		var regenAuthors []string
+		if ws.commentsDirty && len(ws.Comments) > 0 {
+			regenCommentsXML, regenAuthors = generateCommentsXML(ws.Comments, ws.commentAuthors)
+			regenVML = generateCommentsVML(ws.Comments)
+			commentsTarget = ws.commentsPartPath
+			if commentsTarget == "" {
+				commentsTarget = plan.unique("xl/comments/comments1.xml")
+			}
+			for _, ur := range ws.unmodeledRels {
+				if strings.HasSuffix(ur.typ, "/vmlDrawing") {
+					vmlTarget = ur.target
+					break
+				}
+			}
+			if vmlTarget == "" {
+				vmlTarget = plan.unique("xl/drawings/vmlDrawing1.vml")
+			}
+		}
+
 		// Preserve unmodeled companion parts (comments, legacy VML
 		// drawings, printer settings, …) and re-emit their relationships
-		// with fresh ids.
-		extras := make([]sheetRelExtra, 0, len(ws.unmodeledRels))
+		// with fresh ids — except the comments parts being regenerated.
+		extras := make([]sheetRelExtra, 0, len(ws.unmodeledRels)+2)
 		kept := make([]unmodeledRel, 0, len(ws.unmodeledRels))
 		for _, ur := range ws.unmodeledRels {
+			if ws.commentsDirty && (strings.HasSuffix(ur.typ, "/comments") || strings.HasSuffix(ur.typ, "/vmlDrawing")) {
+				continue
+			}
 			if _, ok := ws.cachedParts[ur.target]; !ok {
 				continue // part missing from the cache; drop the reference
 			}
 			preserveUnmodeledParts(ws.cachedParts, ur.target, plan, companions)
 			extras = append(extras, sheetRelExtra{typ: ur.typ, target: ur.target})
 			kept = append(kept, ur)
+		}
+		if ws.commentsDirty && len(ws.Comments) > 0 {
+			if _, ok := plan.defaults["vml"]; !ok {
+				plan.defaults["vml"] = ctVMLDrawing
+			}
+			addCompanion(commentsTarget, []byte(regenCommentsXML), ctComments)
+			addCompanion(vmlTarget, []byte(regenVML), "")
+			extras = append(extras,
+				sheetRelExtra{typ: relTypeComments, target: commentsTarget},
+				sheetRelExtra{typ: relTypeVMLDrawing, target: vmlTarget})
 		}
 
 		// Sheet rels.
@@ -834,12 +882,41 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 				ridMap[ur.id] = extraRIDs[i]
 			}
 		}
+		// Wire the legacyDrawing element at the regenerated vmlDrawing.
+		var legacyOverride *string
+		if ws.commentsDirty {
+			if len(ws.Comments) > 0 {
+				vmlRID := extraRIDs[len(extraRIDs)-1]
+				if old := rawRelID(ws.legacyDrawingXML); old != "" {
+					ridMap[old] = vmlRID // patched inside generateSheetXML
+				} else {
+					syn := `<legacyDrawing r:id="` + vmlRID + `"/>` + patchRawRID(ws.legacyDrawingHFXML, ridMap)
+					legacyOverride = &syn
+				}
+			} else {
+				// All comments removed: drop the legacyDrawing element but
+				// keep an unrelated header/footer vml reference.
+				hf := patchRawRID(ws.legacyDrawingHFXML, ridMap)
+				legacyOverride = &hf
+			}
+		}
 		if relsXML != "" {
 			addCompanion(relsPathFor(sheetPath), []byte(relsXML), "")
 		}
 
+		// Page layout edited through the Set* methods: regenerate those
+		// elements from the model, keeping the printerSettings r:id of the
+		// loaded pageSetup element (its rel is preserved above).
+		if ws.pageLayoutDirty {
+			ws.sheetProtectionXML = buildSheetProtectionXML(ws.Protection)
+			ws.printOptionsXML = buildPrintOptionsXML(ws.PrintOptions)
+			ws.pageMarginsXML = buildPageMarginsXML(ws.PageMargins)
+			ws.pageSetupXML = buildPageSetupXML(ws.PageSetup, rawRelID(ws.pageSetupXML))
+			ws.pageLayoutDirty = false
+		}
+
 		// Sheet XML.
-		sheetContent, err := generateSheetXML(ws, ssIndex, ridMap)
+		sheetContent, err := generateSheetXML(ws, ssIndex, ridMap, legacyOverride)
 		if err != nil {
 			return fmt.Errorf("saving workbook: sheet %q: %w", ws.Name, err)
 		}
@@ -849,6 +926,44 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 		// reuses exactly what was just written.
 		ws.sourceXML = []byte(sheetContent)
 		ws.cachedParts = companions
+
+		// Sync the comments bookkeeping with what was just written so the
+		// next save preserves the regenerated parts verbatim.
+		if ws.commentsDirty {
+			ws.commentsDirty = false
+			dropCommentRels := func() {
+				filtered := make([]unmodeledRel, 0, len(ws.unmodeledRels))
+				for _, ur := range ws.unmodeledRels {
+					if strings.HasSuffix(ur.typ, "/comments") || strings.HasSuffix(ur.typ, "/vmlDrawing") {
+						continue
+					}
+					filtered = append(filtered, ur)
+				}
+				ws.unmodeledRels = filtered
+			}
+			if len(ws.Comments) > 0 {
+				vmlRID := extraRIDs[len(extraRIDs)-1]
+				commentsRID := extraRIDs[len(extraRIDs)-2]
+				dropCommentRels()
+				ws.unmodeledRels = append(ws.unmodeledRels,
+					unmodeledRel{id: commentsRID, typ: relTypeComments, target: commentsTarget},
+					unmodeledRel{id: vmlRID, typ: relTypeVMLDrawing, target: vmlTarget})
+				ws.commentsPartPath = commentsTarget
+				ws.commentAuthors = regenAuthors
+				if legacyOverride != nil {
+					ws.legacyDrawingXML = `<legacyDrawing r:id="` + vmlRID + `"/>`
+					ws.legacyDrawingHFXML = patchRawRID(ws.legacyDrawingHFXML, ridMap)
+				} else {
+					ws.legacyDrawingXML = patchRawRID(ws.legacyDrawingXML, ridMap)
+				}
+			} else {
+				dropCommentRels()
+				ws.commentsPartPath = ""
+				ws.commentAuthors = nil
+				ws.legacyDrawingXML = ""
+				ws.legacyDrawingHFXML = patchRawRID(ws.legacyDrawingHFXML, ridMap)
+			}
+		}
 	}
 
 	// ---- workbook.xml + rels ----
@@ -1106,7 +1221,7 @@ func generateWorkbookXML(wb *Workbook, hasSST, hasStyles bool, pivotCaches []wor
 		R:            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
 		BookViews:    wb.bookViewsXML,
 		Sheets:       outSheets{Sheet: sheets},
-		DefinedNames: wb.definedNamesXML,
+		DefinedNames: buildDefinedNamesXML(wb.DefinedNames),
 		CalcPr:       wb.calcPrXML,
 	}
 	if len(pivotCaches) > 0 {
@@ -1177,8 +1292,10 @@ type rowCell struct {
 // generateSheetXML renders a worksheet part. ridMap maps original rIds of
 // preserved unmodeled relationships (vmlDrawing, printerSettings, …) to
 // the freshly assigned ids in the regenerated sheet .rels; cached raw
-// elements carrying an r:id are patched through it.
-func generateSheetXML(ws *Worksheet, ssIndex map[string]int, ridMap map[string]string) (string, error) {
+// elements carrying an r:id are patched through it. legacyOverride, when
+// non-nil, replaces the sheet's cached legacyDrawing/legacyDrawingHF
+// elements wholesale (used when comments are regenerated or removed).
+func generateSheetXML(ws *Worksheet, ssIndex map[string]int, ridMap map[string]string, legacyOverride *string) (string, error) {
 	// Group cells by row, parsing each A1 reference exactly once.
 	rows := make(map[int][]rowCell)
 	for _, c := range ws.cells.All() {
@@ -1186,14 +1303,24 @@ func generateSheetXML(ws *Worksheet, ssIndex map[string]int, ridMap map[string]s
 		rows[row] = append(rows[row], rowCell{col: colToNum(colName), cell: c})
 	}
 
-	// Rows with an explicit height but no cells still need a <row> element
-	// so the height survives.
+	// Rows with an explicit height, hidden state, or outline level but no
+	// cells still need a <row> element so the property survives.
 	rowSet := make(map[int]bool, len(rows)+len(ws.RowHeights))
 	for r := range rows {
 		rowSet[r] = true
 	}
 	for r, h := range ws.RowHeights {
 		if h > 0 {
+			rowSet[r] = true
+		}
+	}
+	for r, hidden := range ws.HiddenRows {
+		if hidden {
+			rowSet[r] = true
+		}
+	}
+	for r, level := range ws.RowOutline {
+		if level > 0 {
 			rowSet[r] = true
 		}
 	}
@@ -1219,23 +1346,24 @@ func generateSheetXML(ws *Worksheet, ssIndex map[string]int, ridMap map[string]s
 			or.Ht = h
 			or.CustomHeight = 1
 		}
+		if ws.HiddenRows[r] {
+			or.Hidden = 1
+		}
+		if level := ws.RowOutline[r]; level > 0 {
+			or.OutlineLevel = level
+		}
 		outRows = append(outRows, or)
 	}
 
 	// Re-emit unmodeled sheet-level elements cached at load, patching
 	// r:id references to the ids assigned by the regenerated .rels part.
-	patchRID := func(rawXML string) string {
-		old := rawRelID(rawXML)
-		if old == "" {
-			return rawXML
-		}
-		if nid, ok := ridMap[old]; ok && nid != old {
-			return strings.Replace(rawXML, `r:id="`+old+`"`, `r:id="`+nid+`"`, 1)
-		}
-		return rawXML
+	legacy := patchRawRID(ws.legacyDrawingXML, ridMap) + patchRawRID(ws.legacyDrawingHFXML, ridMap)
+	if legacyOverride != nil {
+		legacy = *legacyOverride
 	}
 
 	wsOut := outWorksheet{
+		R:                     "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
 		SheetViews:            buildSheetViews(ws),
 		Cols:                  buildCols(ws),
 		SheetData:             outSheetData{Rows: outRows},
@@ -1243,8 +1371,8 @@ func generateSheetXML(ws *Worksheet, ssIndex map[string]int, ridMap map[string]s
 		ConditionalFormatting: buildConditionalFormattings(ws.ConditionalFormattings),
 		DataValidations:       buildDataValidations(ws.DataValidations),
 		Hyperlinks:            buildHyperlinks(ws),
-		PrintSettings:         ws.printOptionsXML + ws.pageMarginsXML + patchRID(ws.pageSetupXML),
-		LegacyDrawing:         patchRID(ws.legacyDrawingXML) + patchRID(ws.legacyDrawingHFXML),
+		PrintSettings:         ws.printOptionsXML + ws.pageMarginsXML + patchRawRID(ws.pageSetupXML, ridMap),
+		LegacyDrawing:         legacy,
 		TableParts:            buildTableParts(ws.Tables),
 	}
 	if ws.AutoFilterRange != "" {
@@ -1261,6 +1389,20 @@ func generateSheetXML(ws *Worksheet, ssIndex map[string]int, ridMap map[string]s
 		wsOut.Drawing = &outDrawingRef{RID: drawingRID(ws.Tables)}
 	}
 	return marshalXML(wsOut)
+}
+
+// patchRawRID rewrites the r:id attribute of a cached raw element to the
+// regenerated relationship id, leaving the element untouched when it has
+// no r:id or no mapping.
+func patchRawRID(rawXML string, ridMap map[string]string) string {
+	old := rawRelID(rawXML)
+	if old == "" {
+		return rawXML
+	}
+	if nid, ok := ridMap[old]; ok && nid != old {
+		return strings.Replace(rawXML, `r:id="`+old+`"`, `r:id="`+nid+`"`, 1)
+	}
+	return rawXML
 }
 
 // rawRelID extracts the r:id attribute value from a raw XML element, or ""
@@ -1349,23 +1491,59 @@ func buildSheetViews(ws *Worksheet) *outSheetViews {
 // buildCols emits one <col> entry per sized column, in ascending column
 // order, and nil when no widths are set.
 func buildCols(ws *Worksheet) *outCols {
-	if len(ws.ColumnWidths) == 0 {
+	if len(ws.ColumnWidths) == 0 && len(ws.HiddenColumns) == 0 && len(ws.ColumnOutline) == 0 {
 		return nil
 	}
-	nums := make([]int, 0, len(ws.ColumnWidths))
-	byNum := make(map[int]float64, len(ws.ColumnWidths))
+	type colProps struct {
+		width   float64
+		hidden  bool
+		outline int
+	}
+	byNum := make(map[int]*colProps)
+	props := func(letter string) *colProps {
+		n := colToNum(strings.ToUpper(strings.TrimSpace(letter))) + 1 // 1-based <col min/max>
+		if n < 1 || n > maxColCount {
+			return nil
+		}
+		p, ok := byNum[n]
+		if !ok {
+			p = &colProps{}
+			byNum[n] = p
+		}
+		return p
+	}
 	for letter, w := range ws.ColumnWidths {
 		if w <= 0 {
 			continue
 		}
-		n := colToNum(strings.ToUpper(strings.TrimSpace(letter))) + 1 // 1-based <col min/max>
-		if n < 1 || n > maxColCount {
+		if p := props(letter); p != nil {
+			p.width = w
+		}
+	}
+	for letter, hidden := range ws.HiddenColumns {
+		if !hidden {
 			continue
 		}
-		if _, seen := byNum[n]; !seen {
+		if p := props(letter); p != nil {
+			p.hidden = true
+		}
+	}
+	for letter, level := range ws.ColumnOutline {
+		if level <= 0 {
+			continue
+		}
+		if p := props(letter); p != nil {
+			p.outline = level
+		}
+	}
+	if len(byNum) == 0 {
+		return nil
+	}
+	nums := make([]int, 0, len(byNum))
+	for n, p := range byNum {
+		if p.width > 0 || p.hidden || p.outline > 0 {
 			nums = append(nums, n)
 		}
-		byNum[n] = w
 	}
 	if len(nums) == 0 {
 		return nil
@@ -1373,7 +1551,18 @@ func buildCols(ws *Worksheet) *outCols {
 	sort.Ints(nums)
 	cols := make([]outCol, 0, len(nums))
 	for _, n := range nums {
-		cols = append(cols, outCol{Min: n, Max: n, Width: byNum[n], CustomWidth: 1})
+		p := byNum[n]
+		oc := outCol{Min: n, Max: n, Width: p.width}
+		if p.width > 0 {
+			oc.CustomWidth = 1
+		}
+		if p.hidden {
+			oc.Hidden = 1
+		}
+		if p.outline > 0 {
+			oc.OutlineLevel = p.outline
+		}
+		cols = append(cols, oc)
 	}
 	return &outCols{Cols: cols}
 }

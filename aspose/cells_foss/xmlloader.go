@@ -113,6 +113,11 @@ type xmlWorksheet struct {
 	MergeCells      *xmlMergeCells      `xml:"mergeCells"`
 	DataValidations *xmlDataValidations `xml:"dataValidations"`
 	Hyperlinks      *xmlHyperlinks      `xml:"hyperlinks"`
+
+	SheetProtection *xmlSheetProtection `xml:"sheetProtection"`
+	PrintOptions    *xmlPrintOptions    `xml:"printOptions"`
+	PageMargins     *xmlPageMargins     `xml:"pageMargins"`
+	PageSetup       *xmlPageSetup       `xml:"pageSetup"`
 }
 
 type xmlSheetViews struct {
@@ -134,10 +139,12 @@ type xmlCols struct {
 }
 
 type xmlCol struct {
-	Min         int     `xml:"min,attr"`
-	Max         int     `xml:"max,attr"`
-	Width       float64 `xml:"width,attr"`
-	CustomWidth bool    `xml:"customWidth,attr"`
+	Min          int     `xml:"min,attr"`
+	Max          int     `xml:"max,attr"`
+	Width        float64 `xml:"width,attr"`
+	CustomWidth  bool    `xml:"customWidth,attr"`
+	Hidden       bool    `xml:"hidden,attr"`
+	OutlineLevel int     `xml:"outlineLevel,attr"`
 }
 
 type xmlAutoFilter struct {
@@ -195,6 +202,8 @@ type xmlRow struct {
 	R            int       `xml:"r,attr"`
 	Ht           float64   `xml:"ht,attr"`
 	CustomHeight bool      `xml:"customHeight,attr"`
+	Hidden       bool      `xml:"hidden,attr"`
+	OutlineLevel int       `xml:"outlineLevel,attr"`
 	Cells        []xmlCell `xml:"c"`
 }
 
@@ -406,11 +415,11 @@ func loadWorkbookFromReader(zr *zip.Reader, path string) (*Workbook, error) {
 		origCT:     origCT,
 		// Unmodeled workbook.xml elements are cached raw and re-emitted
 		// verbatim when workbook.xml is regenerated; dropping them would
-		// destroy named ranges (definedNames), the active-sheet view
-		// (bookViews) and the calc chain id (calcPr).
-		bookViewsXML:    extractRawElement(wbRaw, "bookViews"),
-		definedNamesXML: extractRawElement(wbRaw, "definedNames"),
-		calcPrXML:       extractRawElement(wbRaw, "calcPr"),
+		// destroy the active-sheet view (bookViews) and the calc chain id
+		// (calcPr). Named ranges are parsed into the DefinedNames model.
+		bookViewsXML: extractRawElement(wbRaw, "bookViews"),
+		calcPrXML:    extractRawElement(wbRaw, "calcPr"),
+		DefinedNames: loadDefinedNames(wbRaw),
 	}
 
 	// 5. Load the VBA project part (macro-enabled workbooks). The bytes are
@@ -474,6 +483,10 @@ func loadWorkbookFromReader(zr *zip.Reader, path string) (*Workbook, error) {
 			return nil, fmt.Errorf("sheet %d pivot tables: %w", i+1, err)
 		}
 		wb.Worksheets[i].PivotTables = pivotTables
+
+		// Cell notes are parsed into the model for read access; the parts
+		// themselves stay in the preservation cache until edited.
+		loadComments(wb.Worksheets[i], zr)
 	}
 
 	// 11. Wire parent references.
@@ -669,6 +682,18 @@ func parseWorksheetXML(zr *zip.Reader, fullPath string, ss []string) (*Worksheet
 			}
 			ws.RowHeights[rowNum] = row.Ht
 		}
+		if row.Hidden {
+			if ws.HiddenRows == nil {
+				ws.HiddenRows = make(map[int]bool)
+			}
+			ws.HiddenRows[rowNum] = true
+		}
+		if row.OutlineLevel > 0 {
+			if ws.RowOutline == nil {
+				ws.RowOutline = make(map[int]int)
+			}
+			ws.RowOutline[rowNum] = row.OutlineLevel
+		}
 		// colToNum/numToCol are zero-based; -1 makes the first implicit
 		// cell of a row land on column A.
 		prevCol := -1
@@ -697,6 +722,7 @@ func parseWorksheetXML(zr *zip.Reader, fullPath string, ss []string) (*Worksheet
 		}
 	}
 	loadSheetLayout(ws, &sheet, zr, fullPath)
+	loadPageLayout(ws, &sheet)
 	if sheet.DataValidations != nil {
 		for _, xdv := range sheet.DataValidations.DVs {
 			dv := &DataValidation{
@@ -780,18 +806,36 @@ func loadSheetLayout(ws *Worksheet, sheet *xmlWorksheet, zr *zip.Reader, sheetPa
 
 	if sheet.Cols != nil {
 		for _, c := range sheet.Cols.Cols {
-			if c.Width <= 0 || c.Min < 1 || c.Max < c.Min {
+			if c.Min < 1 || c.Max < c.Min {
+				continue
+			}
+			if c.Width <= 0 && !c.Hidden && c.OutlineLevel <= 0 {
 				continue
 			}
 			last := c.Max
 			if last > maxColCount {
 				last = maxColCount
 			}
-			if ws.ColumnWidths == nil {
-				ws.ColumnWidths = make(map[string]float64)
-			}
 			for n := c.Min; n <= last; n++ {
-				ws.ColumnWidths[numToCol(n-1)] = c.Width // <col min/max> is 1-based; numToCol 0-based
+				letter := numToCol(n - 1) // <col min/max> is 1-based; numToCol 0-based
+				if c.Width > 0 {
+					if ws.ColumnWidths == nil {
+						ws.ColumnWidths = make(map[string]float64)
+					}
+					ws.ColumnWidths[letter] = c.Width
+				}
+				if c.Hidden {
+					if ws.HiddenColumns == nil {
+						ws.HiddenColumns = make(map[string]bool)
+					}
+					ws.HiddenColumns[letter] = true
+				}
+				if c.OutlineLevel > 0 {
+					if ws.ColumnOutline == nil {
+						ws.ColumnOutline = make(map[string]int)
+					}
+					ws.ColumnOutline[letter] = c.OutlineLevel
+				}
 			}
 		}
 	}

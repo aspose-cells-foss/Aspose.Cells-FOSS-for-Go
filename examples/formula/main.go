@@ -1,5 +1,7 @@
-// Formula example: create a workbook with SUM / AVERAGE formulas and
-// evaluate them with the built-in formula engine.
+// Formula example: create a workbook with SUM / AVERAGE formulas, evaluate
+// them with the built-in formula engine, use the extended function library
+// (SUMIF, COUNTIFS, IFERROR, TEXT, DATE, TRIM) and table structured
+// references, and refresh every cached result with Workbook.CalculateAll.
 //
 //	cd examples && go run ./formula/
 package main
@@ -98,6 +100,52 @@ func main() {
 	ws.Cells().Set("A11", "DIV ERROR")
 	ws.Cells().Set("B11", divResult)
 
+	// ---- Extended function library ----
+	fmt.Println("\nExtended functions:")
+	for _, f := range []string{
+		`SUMIF(B2:B6,">1000")`,
+		`COUNTIFS(A2:A6,"M*",B2:B6,">=960")`,
+		`IFERROR(1/0,"trapped")`,
+		`TEXT(AVERAGE(B2:B6),"#,##0.00")`,
+		`YEAR(DATE(2024,5,17))`,
+		`TRIM("  padded   text ")`,
+	} {
+		r, ferr := cells_foss.CalculateFormula(f, ws)
+		if ferr != nil {
+			fmt.Printf("  %s -> ERROR: %v\n", f, ferr)
+			continue
+		}
+		fmt.Printf("  %s = %v\n", f, r)
+	}
+
+	// ---- Table structured references ----
+	if tbl := ws.AddTable("A1:B6"); tbl != nil {
+		tbl.Name = "SalesTable"
+		r, ferr := cells_foss.CalculateFormula("SUM(SalesTable[Sales])*2", ws)
+		if ferr != nil {
+			fmt.Printf("  structured reference: %v\n", ferr)
+		} else {
+			fmt.Printf("  SUM(SalesTable[Sales])*2 = %v (structured reference)\n", r)
+		}
+	}
+
+	// ---- Dependency-ordered recalculation ----
+	// CalculateAll evaluates every formula cell of the workbook — including
+	// the cross-sheet one on Summary — in dependency order and caches the
+	// results, so the saved file carries up-to-date <v> values.
+	fmt.Println("\nRecalculating the workbook …")
+	if err := wb.CalculateAll(); err != nil {
+		fmt.Printf("CalculateAll: %v\n", err)
+		return
+	}
+	for _, ref := range []string{"B7", "B8", "B9", "B10"} {
+		c, _ := ws.Cells().Get(ref)
+		fmt.Printf("  cached %s = %s\n", ref, c.AsString())
+	}
+	if c, err := summary.Cells().Get("B1"); err == nil {
+		fmt.Printf("  cached Summary!B1 = %s\n", c.AsString())
+	}
+
 	outPath := "outputfiles/formula.xlsx"
 	if err := wb.Save(outPath); err != nil {
 		fmt.Printf("\nError saving: %v\n", err)
@@ -107,6 +155,10 @@ func main() {
 
 	// Error values round-trip: they are stored as t="e" cells.
 	if loaded, err := cells_foss.LoadWorkbook(outPath); err == nil {
+		if c, err := loaded.Worksheets[0].Cells().Get("B7"); err == nil {
+			fmt.Printf("Reloaded B7: %v (formula %q, cached by CalculateAll)\n",
+				c.Value, c.GetFormula())
+		}
 		if c, err := loaded.Worksheets[0].Cells().Get("B11"); err == nil {
 			fmt.Printf("Reloaded B11: %v (%T)\n", c.Value, c.Value)
 		}

@@ -54,6 +54,22 @@ type Worksheet struct {
 	// SetRowHeight maintains it.
 	RowHeights map[int]float64
 
+	// HiddenRows maps 1-based row numbers to their hidden state.
+	// SetRowHidden maintains it.
+	HiddenRows map[int]bool
+
+	// RowOutline maps 1-based row numbers to outline levels (1-7) for
+	// grouping. SetRowOutlineLevel maintains it.
+	RowOutline map[int]int
+
+	// HiddenColumns maps column letters ("A") to their hidden state.
+	// SetColumnHidden maintains it.
+	HiddenColumns map[string]bool
+
+	// ColumnOutline maps column letters ("A") to outline levels (1-7).
+	// SetColumnOutlineLevel maintains it.
+	ColumnOutline map[string]int
+
 	// FrozenRow and FrozenCol are the number of rows frozen at the top and
 	// columns frozen at the left of the sheet (see FreezePanes). Both zero
 	// means no freeze.
@@ -67,6 +83,35 @@ type Worksheet struct {
 	// Hyperlinks holds the links attached to cells of this worksheet.
 	// Use AddHyperlink / AddInternalHyperlink / RemoveHyperlink to maintain it.
 	Hyperlinks []*Hyperlink
+
+	// Comments holds the cell notes (legacy comments) anchored on this
+	// sheet. Use AddComment / GetComment / RemoveComment to maintain it.
+	Comments []*Comment
+
+	// PageSetup, PageMargins, PrintOptions, and Protection mirror the
+	// sheet's print and protection settings. They are populated on load
+	// for reading; changes persist only through the Set* methods, which
+	// regenerate the elements on save (until then the loaded raw XML is
+	// re-emitted verbatim).
+	PageSetup    *PageSetup
+	PageMargins  *PageMargins
+	PrintOptions *PrintOptions
+	Protection   *SheetProtection
+
+	// pageLayoutDirty marks the page-layout models as edited through the
+	// setters, so the saver regenerates those elements from the model.
+	pageLayoutDirty bool
+
+	// commentsDirty marks the comments model as edited through the API,
+	// so the saver regenerates the comments and vmlDrawing parts instead
+	// of preserving the loaded ones verbatim.
+	commentsDirty bool
+
+	// commentsPartPath is the package path of the sheet's comments part
+	// as loaded (or last generated), and commentAuthors the authors list
+	// keeping loaded author ids stable across regeneration.
+	commentsPartPath string
+	commentAuthors   []string
 
 	// sourceXML caches the raw XML bytes of this worksheet as read from the
 	// .xlsx file. When the sheet has not been modified this payload is

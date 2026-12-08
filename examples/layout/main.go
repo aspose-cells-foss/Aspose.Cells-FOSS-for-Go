@@ -92,6 +92,14 @@ func main() {
 	}
 	fmt.Printf("Second link on E3 rejected: %v\n", err)
 
+	// Hide a helper row and an unused column, and group the data rows
+	// under an outline level so Excel shows collapse buttons.
+	must(ws.SetRowHidden(6, true))
+	must(ws.SetColumnHidden("F", true))
+	must(ws.SetRowOutlineLevel(3, 1))
+	must(ws.SetRowOutlineLevel(4, 1))
+	fmt.Println("Row 6 + column F hidden; rows 3-4 grouped at outline level 1")
+
 	path := "outputfiles/layout.xlsx"
 	must(wb.Save(path))
 	fmt.Printf("Saved %s\n", path)
@@ -113,6 +121,8 @@ func main() {
 			fmt.Printf("  hyperlink:   %s → %s (internal)\n", h.Ref, h.Location)
 		}
 	}
+	fmt.Printf("  hidden:      row 6 = %v, column F = %v\n", lws.HiddenRows[6], lws.HiddenColumns["F"])
+	fmt.Printf("  outline:     rows 3-4 at level %d\n", lws.RowOutline[3])
 	fmt.Println("Open in Excel — the title spans A1:D1, the header stays frozen,")
 	fmt.Println("filter buttons sit on row 2, and E3/E4 are clickable links.")
 }

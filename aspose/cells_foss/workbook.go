@@ -13,6 +13,12 @@ type Workbook struct {
 	// Worksheets holds every sheet in the workbook in display order.
 	Worksheets []*Worksheet
 
+	// DefinedNames holds the workbook's named ranges and named formulas
+	// (the <definedNames> block). Entries loaded from a file re-save
+	// verbatim until edited through SetRefersTo/SetComment; use
+	// AddDefinedName/GetDefinedName/RemoveDefinedName to manage them.
+	DefinedNames []*DefinedName
+
 	// SourceXML caches the raw XML bytes of the first worksheet as read from
 	// the .xlsx file. When the workbook has not been modified this payload is
 	// written back verbatim to preserve round-trip fidelity.
@@ -90,12 +96,12 @@ type Workbook struct {
 	// by the cached raw cellXfs entries.
 	stylesBaseCount int
 
-	// Raw XML of unmodeled workbook.xml elements (bookViews, definedNames,
-	// calcPr), cached on load and re-emitted verbatim whenever workbook.xml
-	// is regenerated so named ranges and view/calc settings survive edits.
-	bookViewsXML    string
-	definedNamesXML string
-	calcPrXML       string
+	// Raw XML of unmodeled workbook.xml elements (bookViews, calcPr),
+	// cached on load and re-emitted verbatim whenever workbook.xml is
+	// regenerated so view and calc settings survive edits. definedNames is
+	// modeled separately (see DefinedNames).
+	bookViewsXML string
+	calcPrXML    string
 
 	// styles is the ordered registry of Style records. Index 0 is always the
 	// default cell style.  registerStyle / getStyle manage deduplication.
@@ -212,7 +218,9 @@ func fontEqual(a, b *Font) bool {
 	}
 	return a.Name == b.Name && a.Size == b.Size &&
 		a.Bold == b.Bold && a.Italic == b.Italic &&
-		a.Color == b.Color
+		a.Color == b.Color &&
+		a.Underline == b.Underline && a.Strikeout == b.Strikeout &&
+		a.VertAlign == b.VertAlign
 }
 
 func fillEqual(a, b *Fill) bool {
@@ -222,7 +230,7 @@ func fillEqual(a, b *Fill) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Type == b.Type && a.Color == b.Color
+	return a.Type == b.Type && a.Color == b.Color && a.BgColor == b.BgColor
 }
 
 func alignmentEqual(a, b *Alignment) bool {
@@ -234,7 +242,10 @@ func alignmentEqual(a, b *Alignment) bool {
 	}
 	return a.Horizontal == b.Horizontal &&
 		a.Vertical == b.Vertical &&
-		a.WrapText == b.WrapText
+		a.WrapText == b.WrapText &&
+		a.Indent == b.Indent &&
+		a.TextRotation == b.TextRotation &&
+		a.ShrinkToFit == b.ShrinkToFit
 }
 
 func borderEqual(a, b *Border) bool {
@@ -244,9 +255,15 @@ func borderEqual(a, b *Border) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Top == b.Top && a.Bottom == b.Bottom &&
+	if !(a.Top == b.Top && a.Bottom == b.Bottom &&
 		a.Left == b.Left && a.Right == b.Right &&
-		a.Color == b.Color
+		a.Color == b.Color) {
+		return false
+	}
+	if (a.Sides == nil) != (b.Sides == nil) {
+		return false
+	}
+	return a.Sides == nil || *a.Sides == *b.Sides
 }
 
 // Load opens the .xlsx file at path and returns the populated Workbook.

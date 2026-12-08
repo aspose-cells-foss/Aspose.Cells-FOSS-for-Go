@@ -112,6 +112,99 @@ func (ws *Worksheet) SetRowHeight(row int, height float64) error {
 	return nil
 }
 
+// SetRowHidden marks a 1-based row hidden (or visible again when hidden is
+// false). Hidden rows without cells are still written to the sheet XML.
+func (ws *Worksheet) SetRowHidden(row int, hidden bool) error {
+	if row < 1 || row > maxRowCount {
+		return fmt.Errorf("cells_foss: row %d is outside the sheet area (1..%d)", row, maxRowCount)
+	}
+	if hidden {
+		if ws.HiddenRows == nil {
+			ws.HiddenRows = make(map[int]bool)
+		}
+		ws.HiddenRows[row] = true
+	} else {
+		delete(ws.HiddenRows, row)
+	}
+	ws.Modified = true
+	return nil
+}
+
+// SetRowOutlineLevel sets a row's outline level for grouping (1-7);
+// level 0 removes the row from its outline group.
+func (ws *Worksheet) SetRowOutlineLevel(row, level int) error {
+	if row < 1 || row > maxRowCount {
+		return fmt.Errorf("cells_foss: row %d is outside the sheet area (1..%d)", row, maxRowCount)
+	}
+	if level < 0 || level > 7 {
+		return fmt.Errorf("cells_foss: outline level %d must be in [0, 7]", level)
+	}
+	if level > 0 {
+		if ws.RowOutline == nil {
+			ws.RowOutline = make(map[int]int)
+		}
+		ws.RowOutline[row] = level
+	} else {
+		delete(ws.RowOutline, row)
+	}
+	ws.Modified = true
+	return nil
+}
+
+// SetColumnHidden marks a column, identified by its letter ("A", "BC"),
+// hidden (or visible again when hidden is false).
+func (ws *Worksheet) SetColumnHidden(col string, hidden bool) error {
+	col, err := ws.validateColumnLetter(col)
+	if err != nil {
+		return err
+	}
+	if hidden {
+		if ws.HiddenColumns == nil {
+			ws.HiddenColumns = make(map[string]bool)
+		}
+		ws.HiddenColumns[col] = true
+	} else {
+		delete(ws.HiddenColumns, col)
+	}
+	ws.Modified = true
+	return nil
+}
+
+// SetColumnOutlineLevel sets a column's outline level for grouping (1-7);
+// level 0 removes the column from its outline group.
+func (ws *Worksheet) SetColumnOutlineLevel(col string, level int) error {
+	col, err := ws.validateColumnLetter(col)
+	if err != nil {
+		return err
+	}
+	if level < 0 || level > 7 {
+		return fmt.Errorf("cells_foss: outline level %d must be in [0, 7]", level)
+	}
+	if level > 0 {
+		if ws.ColumnOutline == nil {
+			ws.ColumnOutline = make(map[string]int)
+		}
+		ws.ColumnOutline[col] = level
+	} else {
+		delete(ws.ColumnOutline, col)
+	}
+	ws.Modified = true
+	return nil
+}
+
+// validateColumnLetter normalizes a column letter reference and checks it
+// lies inside the sheet area.
+func (ws *Worksheet) validateColumnLetter(col string) (string, error) {
+	col = strings.ToUpper(strings.TrimSpace(col))
+	if col == "" || len(col) > 3 || !isColumnLetters(col) {
+		return "", fmt.Errorf("cells_foss: %q is not a valid column reference (e.g. \"A\" or \"BC\")", col)
+	}
+	if n := colToNum(col) + 1; n < 1 || n > maxColCount {
+		return "", fmt.Errorf("cells_foss: column %q is outside the sheet area (A..XFD)", col)
+	}
+	return col, nil
+}
+
 // FreezePanes freezes the top row rows and the leftmost col columns of the
 // sheet, keeping them visible while scrolling. FreezePanes(0, 0) removes
 // the freeze. For example FreezePanes(1, 0) freezes the header row.

@@ -60,7 +60,7 @@ flowchart TD
       direction TB
       c1["Cell read and write (A1-style references)"]
       c2["Styles, number formats, and Excel date serials"]
-      c3["Formula engine: 22 functions, cross-sheet refs, error values"]
+      c3["Formula engine: 53 functions, structured refs, CalculateAll recalc"]
       c4["Layout: merges, freeze panes, hyperlinks, row insert/delete"]
       c5["Data validation, tables, charts, and pivot tables"]
     end
@@ -90,23 +90,28 @@ flowchart TD
   `Cell.SetStyle`, with automatic deduplication of identical styles during save. Styles carry
   number formats (built-in or custom codes), and `TimeToSerial`/`SerialToTime` convert between
   Go times and Excel date serials (1900 date system).
-- Worksheets support merged cells, column widths, row heights, freeze panes, auto-filters, and
-  cell hyperlinks, plus `InsertRow`/`DeleteRow` that shift cells and every range-bearing feature
-  (merges, validations, tables, chart ranges, anchors — formula text is not rewritten).
+- Worksheets support merged cells, column widths, row heights, hidden rows/columns, outline
+  grouping, freeze panes, auto-filters, cell hyperlinks, cell comments (notes), page setup /
+  margins / print options, and sheet protection, plus `InsertRow`/`DeleteRow` that shift cells
+  and every range-bearing feature (merges, validations, tables, chart ranges, anchors —
+  formula text is not rewritten). Workbooks carry defined names (`AddDefinedName`) with
+  Excel's naming rules enforced.
 - Formulas are stored with `Cell.SetFormula` and evaluated by the built-in `CalculateFormula`
-  engine: 22 functions (`SUM`, `AVERAGE`, `MAX`, `MIN`, `COUNT`, `COUNTIF`, `VLOOKUP`, `IF`,
-  `AND`, `OR`, `NOT`, `ROUND`, `ABS`, `POWER`, `SQRT`, `CONCAT`, `LEN`, `LEFT`, `RIGHT`, `MID`,
-  `UPPER`, `LOWER`), arithmetic (`+ - * / ^ &`) and comparison operators, cross-sheet references
-  (`Sheet2!A1`, `'My Sheet'!B2:C3`), and Excel error values (`#DIV/0!` and friends) that
-  propagate through evaluation.
+  engine: 53 functions (aggregation, criteria ranges like `SUMIFS`/`COUNTIFS`, lookup, logic
+  incl. `IFERROR`, math, text incl. `TEXT`, and date/time), arithmetic (`+ - * / ^ &`) and
+  comparison operators, cross-sheet references (`Sheet2!A1`, `'My Sheet'!B2:C3`), table
+  structured references (`Sales[Amount]`), and Excel error values (`#DIV/0!` and friends) that
+  propagate through evaluation. `Workbook.CalculateAll` refreshes every formula cell's cached
+  value in dependency order, with cycle detection.
 - Data validation rules (`DataValidation`) restrict a range to dropdown lists or whole/decimal
   ranges using any of the eight comparison operators, with custom error messages, error styles,
   and input prompts; conditional formatting (`ConditionalFormatting`) covers cellIs/text/
   expression rules with DXF styles plus color scales, data bars, icon sets, and top-N rules;
   structured `Table` ranges add header rows and auto-filters; `Chart` objects (bar, line, pie,
-  scatter, area) carry axis titles, legends, and bar direction/grouping; `PivotTable` objects
-  summarize a source range (on the same or another sheet); `Picture` objects (PNG or JPEG) embed
-  images; and VBA projects (`vbaProject.bin`) round-trip for `.xlsm` workbooks.
+  scatter, area, doughnut, radar) carry axis titles, legends, data labels, and bar
+  direction/grouping; `PivotTable` objects summarize a source range (on the same or another
+  sheet); `Picture` objects (PNG or JPEG) embed images; and VBA projects (`vbaProject.bin`)
+  round-trip for `.xlsm` workbooks.
 - `Workbook.SaveTo` writes to any `io.Writer`, and `LoadFrom`/`LoadFromWithPassword` read from
   any `io.Reader` — HTTP responses, zip entries, and network streams work without touching disk.
 - `Workbook.ExportToCSV` and `Workbook.ImportFromCSV` move data to and from CSV with a
@@ -416,9 +421,12 @@ verification tool, and a usage guide alongside it at the repository root:
 │   ├── cell.go / cells.go    #   Cell model and A1-keyed collection
 │   ├── style.go              #   Font, fill, border, alignment, number format
 │   ├── number_format.go      #   Number format codes and Excel date serials (1900 system)
-│   ├── layout.go             #   Merges, column widths, row heights, freeze panes, auto-filter
+│   ├── layout.go             #   Merges, widths, heights, hidden rows/cols, outlines, freeze, filter
 │   ├── rowops.go             #   InsertRow/DeleteRow with full feature shifting
 │   ├── hyperlink.go          #   Cell hyperlinks (external and internal)
+│   ├── comments.go           #   Cell notes with vmlDrawing generation and round-trip
+│   ├── defined_names.go      #   Named ranges/formulas (definedNames block)
+│   ├── pagesetup.go          #   Page setup, margins, print options, sheet protection
 │   ├── formula_engine.go     #   Formula evaluation (functions, arithmetic, cross-sheet refs)
 │   ├── error_value.go        #   Excel error values with propagation through formulas
 │   ├── datavalidation.go     #   Data validation (types and comparison operators)
@@ -438,18 +446,20 @@ verification tool, and a usage guide alongside it at the repository root:
 │   ├── xml_sharedstrings_loader.go                   # sharedStrings.xml loading
 │   └── test_helpers.go       #   Deprecated helpers used by tests/
 ├── tests/                    # Integration tests (public API)
-├── examples/                 # 21 runnable example programs
+├── examples/                 # 23 runnable example programs
 │   ├── basic/                #   Create and save
 │   ├── load_modify_save/     #   Load → modify → save
 │   ├── typed_access/         #   Type-safe cell accessors
 │   ├── style/                #   Style application
 │   ├── number_format/        #   Number formats and date serials
 │   ├── formula/              #   Formulas and calculation
-│   ├── layout/               #   Merges, widths, freeze panes, auto-filter
+│   ├── layout/               #   Merges, widths, hidden rows/cols, outlines, freeze panes
 │   ├── row_operations/       #   InsertRow/DeleteRow shifting
 │   ├── stream_io/            #   SaveTo/LoadFrom over buffers
 │   ├── streaming/            #   Streaming large data
 │   ├── add_worksheet/        #   Adding named worksheets
+│   ├── comments/             #   Cell notes (add, edit, remove)
+│   ├── defined_names/        #   Named ranges and formulas
 │   ├── data_validation/      #   Data validation rules and operators
 │   ├── conditional_format/   #   Conditional formatting rules
 │   ├── table/                #   Structured tables
@@ -490,21 +500,26 @@ charts, pivot tables, pictures, VBA storage, and low-memory row access.
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `Alignment`                 | Alignment controls how cell content is positioned within the cell bounds.                                                       |
 | `Border`                    | Border defines which sides of a cell have a visible rule and the colour of those rules.                                         |
+| `BorderSide`                | One edge of a cell border: line style ("thin", "medium", "dashed", …) and colour.                                              |
+| `BorderSides`               | Per-side border styles and colours, taking precedence over Border's booleans.                                                   |
 | `Cell`                      | Cell represents a single cell in a worksheet grid.                                                                              |
 | `CellNotFoundError`         | Error returned by `Cells.Get` when the reference does not exist in the worksheet.                                               |
 | `Cells`                     | Cells is a collection of Cell values indexed by A1-style string references (e.g. "A1", "B2", "Z100").                           |
 | `Chart`                     | Chart represents a chart embedded in a worksheet (bar, line, pie, scatter, area).                                               |
 | `ChartAnchor`               | ChartAnchor specifies the cell-based position and size of a chart on the worksheet.                                             |
 | `ChartAxis`                 | ChartAxis configures one axis of a Cartesian chart (title, visibility).                                                         |
+| `ChartDataLabels`           | Chart-level data-label configuration (value/category/series/percent/legend key).                                                |
 | `ChartLegend`               | ChartLegend configures a chart's legend (position, overlay).                                                                    |
 | `ChartSeries`               | ChartSeries represents a single data series, referencing its category and value ranges.                                         |
 | `ChartType`                 | Enum of the supported chart types.                                                                                              |
 | `ColorScale`                | ColorScale is a gradient color-scale rule with thresholds and matching ARGB colours.                                            |
+| `Comment`                   | Cell note (legacy comment) with author and text; round-trips with its vmlDrawing companion.                                     |
 | `CondThreshold`             | CondThreshold is one color-scale stop, data-bar endpoint, or icon-set cutoff.                                                   |
 | `ConditionalFormatting`     | ConditionalFormatting is a group of conditional-formatting rules applied to a range of cells (sqref).                           |
 | `ConditionalFormattingRule` | ConditionalFormattingRule represents a single rule (cellIs, text, expression, colorScale, dataBar, iconSet, top10).             |
 | `DataBar`                   | DataBar is an in-cell data-bar rule.                                                                                            |
 | `DataValidation`            | DataValidation represents a single data-validation rule applied to a range of cells on a worksheet.                            |
+| `DefinedName`               | Named range or named formula from the workbook's definedNames block (workbook-wide or sheet-scoped).                            |
 | `ErrorValue`                | Excel error values (`#DIV/0!`, `#N/A`, …) usable as cell values and returned by formula evaluation.                             |
 | `Fill`                      | Fill describes the background appearance of a cell.                                                                             |
 | `Font`                      | Font describes the typographic properties applied to cell text.                                                                 |
@@ -513,11 +528,15 @@ charts, pivot tables, pictures, VBA storage, and low-memory row access.
 | `IconSet`                   | IconSet is an icon-set rule with per-icon thresholds (17 built-in icon sets).                                                   |
 | `InvalidRefError`           | Error for cell references that cannot be parsed.                                                                                |
 | `LegendPosition`            | Enum of where a chart legend is drawn.                                                                                          |
+| `PageMargins`               | Printed-page margins in inches.                                                                                                 |
+| `PageSetup`                 | Printed-page settings: orientation, paper size, scale, fit-to-page.                                                             |
 | `Picture`                   | Picture represents an image embedded in a worksheet.                                                                            |
 | `PivotDataField`            | PivotDataField represents a value field in a pivot table with its aggregation.                                                  |
 | `PivotTable`                | PivotTable represents a pivot table on a worksheet (row, column, and data fields).                                              |
+| `PrintOptions`              | Print flags: centered horizontally/vertically, gridlines, row/column headings.                                                  |
 | `RowCallback`               | RowCallback is invoked by StreamingReader.ProcessRows once for every row in the worksheet.                                      |
 | `SheetNotFoundError`        | Error for a formula reference to a sheet name that does not exist in the workbook.                                              |
+| `SheetProtection`           | Sheet protection flags and stored password hash; `NewSheetProtection` returns Excel's defaults.                                 |
 | `StreamOptions`             | Optional row/column filters for StreamingReader; zero values mean no filtering.                                                 |
 | `StreamingReader`           | StreamingReader reads an .xlsx workbook row by row without loading the entire sheet XML into memory.                            |
 | `Style`                     | Style groups font, fill, alignment, border, and number-format settings into a named formatting record.                          |
@@ -547,17 +566,19 @@ charts, pivot tables, pictures, VBA storage, and low-memory row access.
 
 - Cell references are A1-style strings only (`"A1"`, `"B2"`); tuple/array indices (e.g. `[0, 0]`)
   are not supported.
-- `CalculateFormula` covers the 22 functions listed above, arithmetic/comparison operators, and
-  same-workbook cross-sheet references; the full Excel function library, external-workbook
-  references (`[Book.xlsx]Sheet!A1`), and a dependency-driven recalculation graph are not
-  included. `InsertRow`/`DeleteRow` shift references but never rewrite formula text.
+- `CalculateFormula` covers 53 functions, arithmetic/comparison operators, same-workbook
+  cross-sheet references, and table structured references; the full Excel function library and
+  external-workbook references (`[Book.xlsx]Sheet!A1`) are not included. Recalculation is
+  on-demand via `Workbook.CalculateAll` — editing a cell does not automatically re-evaluate
+  dependents. `InsertRow`/`DeleteRow` shift references but never rewrite formula text.
 - Number formats use the 1900 date system only: `TimeToSerial`/`SerialToTime` reject serials
   below 61 (ambiguous because of Excel's 1900 leap-year bug) and dates beyond 9999-12-31. The
   1904 date system is not supported.
-- Charts cover bar, line, pie, scatter, and area with axis titles, hidden axes, and legends;
-  3D and combo charts, secondary axes, data labels, and gridline styling are not supported, and
-  chart data is referenced by cell range, not embedded. Pivot tables cover row, column, and
-  data fields; calculated fields, grouping, and custom aggregations are not supported.
+- Charts cover bar, line, pie, scatter, area, doughnut, and radar with axis titles, hidden
+  axes, legends, and chart-level data labels; 3D and combo charts, secondary axes, per-series
+  label formatting, and gridline styling are not supported, and chart data is referenced by
+  cell range, not embedded. Pivot tables cover row, column, and data fields; calculated
+  fields, grouping, and custom aggregations are not supported.
 - Conditional formatting does not cover the Excel 2010+ extensions (x14 gradient data bars,
   negative-value formats).
 - Hidden rows/columns, outline grouping, print setup, and sheet protection are not modeled.

@@ -36,8 +36,20 @@ type Font struct {
 	Italic bool
 
 	// Color is the font colour as an ARGB hex string (e.g. "FF000000" for black).
-	// An empty string means the default colour.
+	// An empty string means the default colour. Colors loaded from files may
+	// also carry the "theme:N[:tint]" and "indexed:N" encodings, which are
+	// written back as the corresponding XML attributes.
 	Color string
+
+	// Underline is the underline style: "" (none), "single", "double",
+	// "singleAccounting", or "doubleAccounting".
+	Underline string
+
+	// Strikeout renders the text with a line through it.
+	Strikeout bool
+
+	// VertAlign is "" (baseline), "superscript", or "subscript".
+	VertAlign string
 }
 
 // ---------------------------------------------------------------------------
@@ -46,11 +58,19 @@ type Font struct {
 
 // Fill describes the background appearance of a cell.
 type Fill struct {
-	// Type is the fill pattern: "none", "solid", or "gray125".
+	// Type is the fill pattern: "none", "solid", "gray125", or any other
+	// ST_PatternType value ("lightDown", "darkGrid", …). Gradient fills
+	// loaded from files are preserved verbatim on save but cannot be
+	// created through this model yet.
 	Type string
 
-	// Color is the foreground colour for solid fills as an ARGB hex string.
+	// Color is the foreground colour for pattern fills as an ARGB hex
+	// string (or a "theme:N[:tint]" / "indexed:N" encoding when loaded).
 	Color string
+
+	// BgColor is the background colour of pattern fills (the second colour
+	// of "gray125"-style patterns). Empty omits the attribute.
+	BgColor string
 }
 
 // ---------------------------------------------------------------------------
@@ -68,6 +88,17 @@ type Alignment struct {
 	// WrapText enables automatic line-wrapping when the cell content is wider
 	// than the column.
 	WrapText bool
+
+	// Indent is the number of indent levels applied to left/right-aligned
+	// text (0 = none).
+	Indent int
+
+	// TextRotation is the text rotation in degrees: 0-90 rotates up,
+	// 91-180 maps to Excel's negative angles, and 255 is vertical text.
+	TextRotation int
+
+	// ShrinkToFit scales the text down to fit the column width.
+	ShrinkToFit bool
 }
 
 // ---------------------------------------------------------------------------
@@ -82,6 +113,29 @@ type Border struct {
 	Left   bool
 	Right  bool
 	Color  string // ARGB hex; empty means default (black).
+
+	// Sides carries the per-side line style and colour. When set, it takes
+	// precedence over the booleans and Color above on save; when nil, each
+	// enabled side is written as a "thin" rule in Color. Borders loaded
+	// from files always populate Sides, so medium/double/dashed lines and
+	// per-side colours survive regeneration.
+	Sides *BorderSides
+}
+
+// BorderSides holds the four independently styled edges of a cell border.
+type BorderSides struct {
+	Left   BorderSide
+	Right  BorderSide
+	Top    BorderSide
+	Bottom BorderSide
+}
+
+// BorderSide is one edge of a cell border. An empty Style means the edge
+// has no visible rule; common styles are "thin", "medium", "thick",
+// "double", "hair", "dashed", "dotted", "dashDot", and "mediumDashed".
+type BorderSide struct {
+	Style string
+	Color string // ARGB hex or theme/indexed encoding; empty means automatic.
 }
 
 // ---------------------------------------------------------------------------

@@ -7,11 +7,13 @@ type ChartType string
 
 // Supported chart types.
 const (
-	ChartTypeBar     ChartType = "bar"
-	ChartTypeLine    ChartType = "line"
-	ChartTypePie     ChartType = "pie"
-	ChartTypeScatter ChartType = "scatter"
-	ChartTypeArea    ChartType = "area"
+	ChartTypeBar      ChartType = "bar"
+	ChartTypeLine     ChartType = "line"
+	ChartTypePie      ChartType = "pie"
+	ChartTypeScatter  ChartType = "scatter"
+	ChartTypeArea     ChartType = "area"
+	ChartTypeDoughnut ChartType = "doughnut"
+	ChartTypeRadar    ChartType = "radar"
 )
 
 // Chart represents a chart embedded in a worksheet.
@@ -61,6 +63,28 @@ type Chart struct {
 
 	// Legend adds a legend to the chart. Nil omits the legend element.
 	Legend *ChartLegend
+
+	// DataLabels turns on data labels for every series of the chart.
+	// Nil omits the dLbls element (Excel's default: no labels).
+	DataLabels *ChartDataLabels
+
+	// HoleSize is the doughnut hole size in percent (10-90); 0 saves
+	// Excel's default of 75. Ignored by other chart types.
+	HoleSize int
+
+	// RadarStyle is the radar rendering style: "" or "standard" (the
+	// default), "marker", or "filled". Ignored by other chart types.
+	RadarStyle string
+}
+
+// ChartDataLabels configures which parts of each data point are labeled
+// when Chart.DataLabels is set.
+type ChartDataLabels struct {
+	ShowValue        bool
+	ShowCategoryName bool
+	ShowSeriesName   bool
+	ShowLegendKey    bool
+	ShowPercent      bool // meaningful on pie and doughnut charts
 }
 
 // ChartAxis configures one axis of a chart.
@@ -143,7 +167,8 @@ func (ws *Worksheet) AddChart(chart *Chart) error {
 		return fmt.Errorf("cells_foss: Chart is nil")
 	}
 	switch chart.Type {
-	case ChartTypeBar, ChartTypeLine, ChartTypePie, ChartTypeScatter, ChartTypeArea:
+	case ChartTypeBar, ChartTypeLine, ChartTypePie, ChartTypeScatter, ChartTypeArea,
+		ChartTypeDoughnut, ChartTypeRadar:
 	default:
 		return fmt.Errorf("cells_foss: unsupported chart type %q", chart.Type)
 	}
