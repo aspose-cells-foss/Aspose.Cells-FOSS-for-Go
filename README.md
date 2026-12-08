@@ -100,12 +100,13 @@ flowchart TD
   (`Sheet2!A1`, `'My Sheet'!B2:C3`), and Excel error values (`#DIV/0!` and friends) that
   propagate through evaluation.
 - Data validation rules (`DataValidation`) restrict a range to dropdown lists or whole/decimal
-  ranges using any of the eight comparison operators, with custom error messages and error
-  styles; conditional formatting (`ConditionalFormatting`) covers cellIs/text/expression rules
-  with DXF styles plus color scales, data bars, icon sets, and top-N rules; structured `Table`
-  ranges add header rows and auto-filters; `Chart` objects (bar, line, pie, scatter, area) carry
-  axis titles and legends; `PivotTable` objects summarize a source range; `Picture` objects (PNG
-  or JPEG) embed images; and VBA projects (`vbaProject.bin`) round-trip for `.xlsm` workbooks.
+  ranges using any of the eight comparison operators, with custom error messages, error styles,
+  and input prompts; conditional formatting (`ConditionalFormatting`) covers cellIs/text/
+  expression rules with DXF styles plus color scales, data bars, icon sets, and top-N rules;
+  structured `Table` ranges add header rows and auto-filters; `Chart` objects (bar, line, pie,
+  scatter, area) carry axis titles, legends, and bar direction/grouping; `PivotTable` objects
+  summarize a source range (on the same or another sheet); `Picture` objects (PNG or JPEG) embed
+  images; and VBA projects (`vbaProject.bin`) round-trip for `.xlsm` workbooks.
 - `Workbook.SaveTo` writes to any `io.Writer`, and `LoadFrom`/`LoadFromWithPassword` read from
   any `io.Reader` — HTTP responses, zip entries, and network streams work without touching disk.
 - `Workbook.ExportToCSV` and `Workbook.ImportFromCSV` move data to and from CSV with a

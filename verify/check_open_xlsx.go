@@ -17,9 +17,11 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,6 +66,31 @@ type checkSheet struct {
 			} `xml:"c"`
 		} `xml:"row"`
 	} `xml:"sheetData"`
+	ConditionalFormattings []struct {
+		Rules []struct {
+			Type     string `xml:"type,attr"`
+			Priority int    `xml:"priority,attr"`
+		} `xml:"cfRule"`
+	} `xml:"conditionalFormatting"`
+	DataValidations struct {
+		DVs []struct {
+			Type string `xml:"type,attr"`
+		} `xml:"dataValidation"`
+	} `xml:"dataValidations"`
+}
+
+// cellRefPattern matches canonical A1-style references as Excel writes
+// them: uppercase column letters followed by a row number >= 1.
+var cellRefPattern = regexp.MustCompile(`^[A-Z]{1,3}[1-9][0-9]{0,6}$`)
+
+// rgbPattern matches the ST_UnsignedIntHex lexical form (6 or 8 hex
+// digits) used by color @rgb attributes.
+var rgbPattern = regexp.MustCompile(`^[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$`)
+
+// validDVTypes enumerates ST_DataValidationType.
+var validDVTypes = map[string]bool{
+	"none": true, "whole": true, "decimal": true, "list": true,
+	"date": true, "time": true, "textLength": true, "custom": true,
 }
 
 type checkSST struct {
@@ -268,7 +295,7 @@ func checkXLSX(pathArg string) error {
 		fmt.Println("  ℹ sharedStrings.xml not present (inline values only)")
 	}
 
-	// ---- Parse each sheet, check SST indices ----
+	// ---- Parse each sheet, check SST indices and schema sanity ----
 	totalRows, totalCells := 0, 0
 	for _, sf := range sheetFiles {
 		var sheet checkSheet
@@ -278,19 +305,61 @@ func checkXLSX(pathArg string) error {
 		rows := len(sheet.SheetData.Rows)
 		cells := 0
 		for _, r := range sheet.SheetData.Rows {
+			if r.R < 1 {
+				return fmt.Errorf("%s: row number %d violates ST_RowId (min 1)", sf, r.R)
+			}
+			seenRefs := make(map[string]bool, len(r.Cells))
 			for _, c := range r.Cells {
 				cells++
+				if !cellRefPattern.MatchString(c.Ref) {
+					return fmt.Errorf("%s: cell reference %q is not a canonical A1 reference", sf, c.Ref)
+				}
+				if seenRefs[c.Ref] {
+					return fmt.Errorf("%s: duplicate cell reference %q in row %d", sf, c.Ref, r.R)
+				}
+				seenRefs[c.Ref] = true
 				if c.T == "s" && sst != nil {
 					idx, err := strconv.Atoi(strings.TrimSpace(c.V))
 					if err != nil || idx < 0 || idx >= len(sst.Items) {
 						return fmt.Errorf("%s: cell %s has out-of-range shared string index %q (%d strings available)", sf, c.Ref, c.V, len(sst.Items))
 					}
 				}
+				// Numeric cells (t="" or t="n") must carry a finite
+				// xsd:double lexical form — "NaN"/"INF" make Excel repair
+				// the file.
+				if (c.T == "" || c.T == "n") && c.V != "" {
+					f, err := strconv.ParseFloat(strings.TrimSpace(c.V), 64)
+					if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+						return fmt.Errorf("%s: cell %s has non-finite numeric value %q", sf, c.Ref, c.V)
+					}
+				}
 			}
+		}
+		for _, cf := range sheet.ConditionalFormattings {
+			for _, rule := range cf.Rules {
+				if rule.Priority < 1 {
+					return fmt.Errorf("%s: cfRule type=%q has priority %d (ST_CfPriority min 1)", sf, rule.Type, rule.Priority)
+				}
+			}
+		}
+		for _, dv := range sheet.DataValidations.DVs {
+			if dv.Type != "" && !validDVTypes[dv.Type] {
+				return fmt.Errorf("%s: dataValidation type %q is not a valid ST_DataValidationType", sf, dv.Type)
+			}
+		}
+		// rgb attributes must be hex, never theme:/indexed: encodings.
+		if err := checkRGBAttrs(entries[sf], sf); err != nil {
+			return err
 		}
 		fmt.Printf("  ✓ %s: %d row(s), %d cell(s)\n", sf, rows, cells)
 		totalRows += rows
 		totalCells += cells
+	}
+
+	if styles, ok := entries["xl/styles.xml"]; ok {
+		if err := checkRGBAttrs(styles, "xl/styles.xml"); err != nil {
+			return err
+		}
 	}
 
 	// ---- Summary ----
@@ -304,6 +373,29 @@ func checkXLSX(pathArg string) error {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+// checkRGBAttrs scans a part for rgb="…" attributes whose value is not a
+// valid ST_UnsignedIntHex color (e.g. "theme:1" written into rgb, which
+// makes Excel repair the file).
+func checkRGBAttrs(data []byte, part string) error {
+	rest := data
+	for {
+		i := bytes.Index(rest, []byte(`rgb="`))
+		if i < 0 {
+			return nil
+		}
+		rest = rest[i+len(`rgb="`):]
+		j := bytes.IndexByte(rest, '"')
+		if j < 0 {
+			return nil
+		}
+		val := string(rest[:j])
+		if !rgbPattern.MatchString(val) {
+			return fmt.Errorf("%s: rgb=%q is not a valid hex color (ST_UnsignedIntHex)", part, val)
+		}
+		rest = rest[j:]
+	}
+}
 
 // checkWellFormed reports whether data is well-formed XML by decoding it
 // token by token (no schema validation).

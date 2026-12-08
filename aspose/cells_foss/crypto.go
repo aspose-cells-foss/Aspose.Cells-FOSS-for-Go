@@ -49,6 +49,12 @@ const (
 	agileSegmentSize        = 4096   // package encryption segment size
 	agileVersion            = 0x00040004
 	passwordKeyEncryptorURI = "http://schemas.microsoft.com/office/2006/keyEncryptor/password"
+
+	// maxAgileSpinCount is the largest password-derivation iteration count
+	// [MS-OFFCRYPTO] allows. Key derivation runs spinCount hash iterations
+	// per block key before the password can be verified, so files declaring
+	// larger values are rejected up front rather than consuming unbounded CPU.
+	maxAgileSpinCount = 10000000
 )
 
 // Agile block keys ([MS-OFFCRYPTO] 2.3.4.11–2.3.4.16). The spec states them
@@ -467,6 +473,19 @@ func verifyDataIntegrity(di xmlDataIntegrity, origSize uint64, ciphertext, secre
 		return err
 	}
 
+	// Both fields are padded with random bytes up to a block-size multiple
+	// when encrypted; only the first hash-size bytes are significant
+	// ([MS-OFFCRYPTO] 2.3.4.16). For hashes shorter than the cipher block
+	// (e.g. SHA-1: 20 bytes in a 32-byte block) the padding must be dropped
+	// from both the key and the value before the comparison.
+	hashLen := hf().Size()
+	if len(hmacKey) > hashLen {
+		hmacKey = hmacKey[:hashLen]
+	}
+	if len(hmacVal) > hashLen {
+		hmacVal = hmacVal[:hashLen]
+	}
+
 	mac := hmac.New(hf, hmacKey)
 	var sizeHdr [8]byte
 	binary.LittleEndian.PutUint64(sizeHdr[:], origSize)
@@ -556,15 +575,28 @@ func decryptPackageAgile(info xmlEncryptionInfo, ciphertext []byte, password str
 	if err != nil || spin <= 0 {
 		spin = spinCount
 	}
-	ekKeyBytes, err := strconv.Atoi(strings.TrimSpace(ek.KeyBits))
-	if err != nil || ekKeyBytes <= 0 {
-		ekKeyBytes = keyBits
+	if spin > maxAgileSpinCount {
+		return nil, fmt.Errorf("decryption: spinCount %d exceeds the maximum of %d", spin, maxAgileSpinCount)
 	}
-	ekKeyBytes /= 8
+
+	// AES only exists in 128/192/256-bit variants; anything else is rejected
+	// before key derivation, which would otherwise allocate keyBits/8 bytes
+	// per derived key from an attacker-controlled attribute.
+	ekKeyBits, err := strconv.Atoi(strings.TrimSpace(ek.KeyBits))
+	if err != nil || ekKeyBits <= 0 {
+		ekKeyBits = keyBits
+	}
+	if ekKeyBits != 128 && ekKeyBits != 192 && ekKeyBits != 256 {
+		return nil, fmt.Errorf("decryption: unsupported keyBits %d (want 128, 192, or 256)", ekKeyBits)
+	}
+	ekKeyBytes := ekKeyBits / 8
 
 	pkgKeyBits := kd.KeyBits
 	if pkgKeyBits <= 0 {
 		pkgKeyBits = keyBits
+	}
+	if pkgKeyBits != 128 && pkgKeyBits != 192 && pkgKeyBits != 256 {
+		return nil, fmt.Errorf("decryption: unsupported keyBits %d (want 128, 192, or 256)", pkgKeyBits)
 	}
 
 	iv := fitKey(pwSalt, blockSize)
@@ -592,11 +624,17 @@ func decryptPackageAgile(info xmlEncryptionInfo, ciphertext []byte, password str
 	// Password check: hash the decrypted verifier input and compare with the
 	// decrypted verifier hash (constant time). A wrong password yields
 	// garbage in both and fails here rather than producing random plaintext.
+	// The verifier pair belongs to the keyEncryptor domain, so its input
+	// length comes from ek.SaltSize (not keyData's), bounded by the actual
+	// decrypted length.
 	inputLen := saltSize
-	if kd.SaltSize > 0 {
-		inputLen = kd.SaltSize
+	if n, nerr := strconv.Atoi(strings.TrimSpace(ek.SaltSize)); nerr == nil && n > 0 {
+		inputLen = n
 	}
-	if len(verIn) < inputLen {
+	if inputLen > len(verIn) {
+		inputLen = len(verIn)
+	}
+	if inputLen == 0 {
 		return nil, fmt.Errorf("decryption: invalid password")
 	}
 	wantLen := ekHF().Size()

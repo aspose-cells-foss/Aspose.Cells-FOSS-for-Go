@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -79,6 +80,7 @@ func (wb *Workbook) ImportFromCSV(path string, sheetName string, delimiter rune)
 	r.Comma = delimiter
 	r.LazyQuotes = true
 	r.TrimLeadingSpace = true
+	r.FieldsPerRecord = -1 // rows may be ragged, like in Excel's CSV import
 
 	data, err := r.ReadAll()
 	if err != nil {
@@ -197,7 +199,11 @@ func inferCSVValue(s string) interface{} {
 	if n, err := strconv.ParseInt(t, 10, 64); err == nil && strconv.FormatInt(n, 10) == t {
 		return float64(n)
 	}
-	if f, err := strconv.ParseFloat(t, 64); err == nil && strconv.FormatFloat(f, 'g', -1, 64) == t {
+	// ParseFloat accepts "NaN", "Inf" and friends; those are not numbers a
+	// spreadsheet can store, so such fields stay text.
+	if f, err := strconv.ParseFloat(t, 64); err == nil &&
+		!math.IsNaN(f) && !math.IsInf(f, 0) &&
+		strconv.FormatFloat(f, 'g', -1, 64) == t {
 		return f
 	}
 	return s

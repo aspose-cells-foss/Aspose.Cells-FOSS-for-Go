@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -16,11 +17,17 @@ import (
 // Output XML types (used exclusively for marshaling, never for parsing)
 // ---------------------------------------------------------------------------
 
+// outWorkbookXML field order follows the CT_Workbook sequence: bookViews →
+// sheets → definedNames → calcPr → pivotCaches. The raw-string fields carry
+// unmodeled elements cached verbatim from the loaded workbook.xml.
 type outWorkbookXML struct {
-	XMLName     xml.Name        `xml:"http://schemas.openxmlformats.org/spreadsheetml/2006/main workbook"`
-	R           string          `xml:"xmlns:r,attr"`
-	Sheets      outSheets       `xml:"sheets"`
-	PivotCaches *outPivotCaches `xml:"pivotCaches,omitempty"`
+	XMLName      xml.Name        `xml:"http://schemas.openxmlformats.org/spreadsheetml/2006/main workbook"`
+	R            string          `xml:"xmlns:r,attr"`
+	BookViews    string          `xml:",innerxml"`
+	Sheets       outSheets       `xml:"sheets"`
+	DefinedNames string          `xml:",innerxml"`
+	CalcPr       string          `xml:",innerxml"`
+	PivotCaches  *outPivotCaches `xml:"pivotCaches,omitempty"`
 }
 
 type outSheets struct {
@@ -45,20 +52,26 @@ type outPivotCacheRef struct {
 }
 
 // outWorksheet field order must follow the ECMA-376 CT_Worksheet element
-// sequence: sheetViews → cols → sheetData → autoFilter → mergeCells →
-// conditionalFormatting → dataValidations → hyperlinks → drawing →
-// tableParts. encoding/xml marshals fields in declaration order.
+// sequence: sheetViews → cols → sheetData → sheetProtection → autoFilter →
+// mergeCells → conditionalFormatting → dataValidations → hyperlinks →
+// printOptions → pageMargins → pageSetup → drawing → legacyDrawing →
+// legacyDrawingHF → tableParts. encoding/xml marshals fields in
+// declaration order. The raw-string fields carry unmodeled elements cached
+// verbatim from the loaded sheet.
 type outWorksheet struct {
 	XMLName               xml.Name                   `xml:"http://schemas.openxmlformats.org/spreadsheetml/2006/main worksheet"`
 	SheetViews            *outSheetViews             `xml:"sheetViews,omitempty"`
 	Cols                  *outCols                   `xml:"cols,omitempty"`
 	SheetData             outSheetData               `xml:"sheetData"`
+	SheetProtection       string                     `xml:",innerxml"`
 	AutoFilter            *outAutoFilter             `xml:"autoFilter,omitempty"`
 	MergeCells            *outMergeCells             `xml:"mergeCells,omitempty"`
 	ConditionalFormatting []outConditionalFormatting `xml:"conditionalFormatting,omitempty"`
 	DataValidations       *outDataValidations        `xml:"dataValidations,omitempty"`
 	Hyperlinks            *outHyperlinks             `xml:"hyperlinks,omitempty"`
+	PrintSettings         string                     `xml:",innerxml"`
 	Drawing               *outDrawingRef             `xml:"drawing,omitempty"`
+	LegacyDrawing         string                     `xml:",innerxml"`
 	TableParts            *outTableParts             `xml:"tableParts,omitempty"`
 }
 
@@ -129,22 +142,56 @@ type outRow struct {
 // outCell field order must follow the ECMA-376 CT_Cell sequence: the <f>
 // element precedes <v>. encoding/xml marshals fields in declaration order.
 type outCell struct {
-	Ref string `xml:"r,attr"`
-	T   string `xml:"t,attr,omitempty"`
-	S   int    `xml:"s,attr,omitempty"`
-	F   string `xml:"f,omitempty"`
-	V   string `xml:"v,omitempty"`
+	Ref string      `xml:"r,attr"`
+	T   string      `xml:"t,attr,omitempty"`
+	S   int         `xml:"s,attr,omitempty"`
+	F   *outFormula `xml:"f,omitempty"`
+	V   string      `xml:"v,omitempty"`
 }
 
+// outFormula mirrors CT_CellFormula: the formula text plus the shared/array
+// attributes preserved from loaded files. SI is a pointer so that group 0 —
+// by far the most common — is still emitted.
+type outFormula struct {
+	T    string `xml:"t,attr,omitempty"`
+	SI   *int   `xml:"si,attr"`
+	Ref  string `xml:"ref,attr,omitempty"`
+	Text string `xml:",chardata"`
+}
+
+// outSST emits the shared-string table. Inner carries the concatenated
+// <si> elements: entries loaded from a file are re-emitted verbatim (raw
+// XML preserves rich-text runs and xml:space attributes), fresh entries are
+// marshaled from outSI.
 type outSST struct {
 	XMLName     xml.Name `xml:"http://schemas.openxmlformats.org/spreadsheetml/2006/main sst"`
 	Count       int      `xml:"count,attr"`
 	UniqueCount int      `xml:"uniqueCount,attr"`
-	Items       []outSI  `xml:"si"`
+	Inner       string   `xml:",innerxml"`
 }
 
 type outSI struct {
-	T string `xml:"t"`
+	XMLName xml.Name `xml:"si"`
+	Space   string   `xml:"xml:space,attr,omitempty"`
+	T       string   `xml:"t"`
+}
+
+// spaceAttr returns "preserve" for strings whose leading or trailing
+// whitespace would otherwise be trimmed by Excel: <t> content without
+// xml:space="preserve" is not padding-protected.
+func spaceAttr(s string) string {
+	if s == "" {
+		return ""
+	}
+	switch s[0] {
+	case ' ', '\t', '\n', '\r':
+		return "preserve"
+	}
+	switch s[len(s)-1] {
+	case ' ', '\t', '\n', '\r':
+		return "preserve"
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------
@@ -413,6 +460,25 @@ func seedCounter(parts map[string][]byte, prefix string, cur int) int {
 	return cur
 }
 
+// seedTableIDs raises cur past the largest CT_Table @id carried by cached
+// table parts. Table part names derive from the table name, not a serial
+// number, so the id attributes must be parsed to keep regenerated table
+// ids unique workbook-wide (Excel rejects duplicates).
+func seedTableIDs(parts map[string][]byte, cur int) int {
+	for name, data := range parts {
+		if !strings.HasPrefix(name, "xl/tables/") || !strings.HasSuffix(name, ".xml") {
+			continue
+		}
+		var probe struct {
+			ID int `xml:"id,attr"`
+		}
+		if xml.Unmarshal(data, &probe) == nil && probe.ID > cur {
+			cur = probe.ID
+		}
+	}
+	return cur
+}
+
 // ---------------------------------------------------------------------------
 // Workbook-level part preservation
 // ---------------------------------------------------------------------------
@@ -440,7 +506,7 @@ func preserveWorkbookParts(wb *Workbook, plan *packagePlan) {
 		if !isPreservedWorkbookPart(f.Name) {
 			continue
 		}
-		data, err := readZipFile(zr, f.Name)
+		data, err := readZipEntry(f)
 		if err != nil {
 			continue
 		}
@@ -599,7 +665,7 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 	// ---- Preserve unmodified sheets and reserve their part names ----
 	// Done before regenerating anything so that freshly assigned part
 	// numbers can never collide with parts kept verbatim.
-	var globalPic, globalDraw, globalChart, globalPivot int
+	var globalPic, globalDraw, globalChart, globalPivot, globalTable int
 	for i, ws := range wb.Worksheets {
 		if ws.Modified || ws.sourceXML == nil {
 			continue
@@ -622,14 +688,20 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 		globalChart = seedCounter(ws.cachedParts, "xl/charts/chart", globalChart)
 		globalPivot = seedCounter(ws.cachedParts, "xl/pivotTables/pivotTable", globalPivot)
 		globalPivot = seedCounter(ws.cachedParts, "xl/pivotCache/pivotCacheDefinition", globalPivot)
+		globalTable = seedTableIDs(ws.cachedParts, globalTable)
 	}
 
 	// Pivot caches referenced by preserved pivot tables must keep their
-	// <pivotCaches> entries in the regenerated workbook.xml.
+	// <pivotCaches> entries in the regenerated workbook.xml. Preserved
+	// caches also keep their original cacheIds, so fresh ids must skip
+	// them (cacheId is workbook-unique; duplicates make Excel repair).
 	pivotCaches := collectPreservedPivotCaches(wb)
+	usedCacheIDs := make(map[int]bool, len(pivotCaches))
+	for _, pc := range pivotCaches {
+		usedCacheIDs[pc.cacheID] = true
+	}
 
 	// ---- Regenerate modified sheets and their feature parts ----
-	globalTable := 0
 	drawObjID := 0
 	for i, ws := range wb.Worksheets {
 		if !ws.Modified && ws.sourceXML != nil {
@@ -655,7 +727,7 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 				base = fmt.Sprintf("table%d", globalTable)
 			}
 			tp := plan.unique(fmt.Sprintf("xl/tables/%s.xml", base))
-			tableXML, err := generateTableXML(t, globalTable)
+			tableXML, err := generateTableXML(t, globalTable, ws)
 			if err != nil {
 				return fmt.Errorf("saving workbook: table %q: %w", t.Name, err)
 			}
@@ -669,7 +741,11 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 		for _, ch := range ws.Charts {
 			globalChart++
 			cp := fmt.Sprintf("xl/charts/chart%d.xml", globalChart)
-			addCompanion(cp, []byte(generateChartXML(ch, ws.Name)), ctChart)
+			chartXML, err := generateChartXML(ch, ws.Name)
+			if err != nil {
+				return fmt.Errorf("saving workbook: sheet %q chart %q: %w", ws.Name, ch.Name, err)
+			}
+			addCompanion(cp, []byte(chartXML), ctChart)
 			chartTargets = append(chartTargets, fmt.Sprintf("../charts/chart%d.xml", globalChart))
 		}
 
@@ -709,8 +785,14 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 			globalPivot++
 			n := globalPivot
 
+			cacheID := n
+			for usedCacheIDs[cacheID] {
+				cacheID++
+			}
+			usedCacheIDs[cacheID] = true
+
 			ptPath := fmt.Sprintf("xl/pivotTables/pivotTable%d.xml", n)
-			pivotXML, err := generatePivotTableXML(pt, ws, n)
+			pivotXML, err := generatePivotTableXML(pt, ws, cacheID)
 			if err != nil {
 				return fmt.Errorf("saving workbook: pivot table on sheet %q: %w", ws.Name, err)
 			}
@@ -727,16 +809,37 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 			addCompanion(recPath, []byte(generatePivotCacheRecordsXML(pt)), ctPivotCacheRecords)
 
 			pivotPaths = append(pivotPaths, ptPath)
-			pivotCaches = append(pivotCaches, workbookPivotCache{cacheID: n, defPath: defPath})
+			pivotCaches = append(pivotCaches, workbookPivotCache{cacheID: cacheID, defPath: defPath})
+		}
+
+		// Preserve unmodeled companion parts (comments, legacy VML
+		// drawings, printer settings, …) and re-emit their relationships
+		// with fresh ids.
+		extras := make([]sheetRelExtra, 0, len(ws.unmodeledRels))
+		kept := make([]unmodeledRel, 0, len(ws.unmodeledRels))
+		for _, ur := range ws.unmodeledRels {
+			if _, ok := ws.cachedParts[ur.target]; !ok {
+				continue // part missing from the cache; drop the reference
+			}
+			preserveUnmodeledParts(ws.cachedParts, ur.target, plan, companions)
+			extras = append(extras, sheetRelExtra{typ: ur.typ, target: ur.target})
+			kept = append(kept, ur)
 		}
 
 		// Sheet rels.
-		if relsXML := generateUnifiedSheetRelsXML(tablePaths, drawingPath, pivotPaths, ws.Hyperlinks); relsXML != "" {
+		relsXML, extraRIDs := generateUnifiedSheetRelsXML(tablePaths, drawingPath, pivotPaths, ws.Hyperlinks, extras)
+		ridMap := make(map[string]string, len(kept))
+		for i, ur := range kept {
+			if i < len(extraRIDs) {
+				ridMap[ur.id] = extraRIDs[i]
+			}
+		}
+		if relsXML != "" {
 			addCompanion(relsPathFor(sheetPath), []byte(relsXML), "")
 		}
 
 		// Sheet XML.
-		sheetContent, err := generateSheetXML(ws, ssIndex)
+		sheetContent, err := generateSheetXML(ws, ssIndex, ridMap)
 		if err != nil {
 			return fmt.Errorf("saving workbook: sheet %q: %w", ws.Name, err)
 		}
@@ -755,7 +858,7 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 	if hasVBA {
 		wbCT = ctWorkbookMacro
 	}
-	wbXML, err := generateWorkbookXML(wb.Worksheets, hasSST, stylesWritten, pivotCaches)
+	wbXML, err := generateWorkbookXML(wb, hasSST, stylesWritten, pivotCaches)
 	if err != nil {
 		return fmt.Errorf("saving workbook: workbook.xml: %w", err)
 	}
@@ -765,17 +868,19 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 
 	// ---- sharedStrings.xml ----
 	var sstRaw []byte
+	var sstBlocks []string
 	switch {
 	case reuseSST:
 		sstRaw = wb.sstRaw
 		plan.add("xl/sharedStrings.xml", sstRaw, ctSharedStrings)
 	case len(ssTable) > 0:
-		ssXML, err := generateSSTXML(ssTable)
+		ssXML, blocks, err := generateSSTXML(wb, ssTable)
 		if err != nil {
 			return fmt.Errorf("saving workbook: sharedStrings.xml: %w", err)
 		}
 		plan.add("xl/sharedStrings.xml", []byte(ssXML), ctSharedStrings)
 		sstRaw = []byte(ssXML)
+		sstBlocks = blocks
 	}
 
 	// ---- Write the package ----
@@ -810,8 +915,12 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 	wb.sstRaw = sstRaw
 	if sstRaw != nil {
 		wb.sstBase = ssTable
+		if sstBlocks != nil {
+			wb.sstSI = sstBlocks
+		}
 	} else {
 		wb.sstBase = nil
+		wb.sstSI = nil
 	}
 	wb.sourceZip = zipBytes
 	wb.origCT = plan.contentTypes()
@@ -819,6 +928,9 @@ func saveWorkbookTo(wb *Workbook, path string, w io.Writer) error {
 		// The merged dxfs block just written becomes the baseline for the
 		// next regeneration, keeping cached dxfIds in saved sheet XML valid.
 		cacheDxfBlock(wb, stylesRaw)
+		// The tables just written (cached raw entries plus fresh ones)
+		// become the new verbatim baseline for the next regeneration.
+		cacheStylesBlocks(wb, stylesRaw)
 	}
 	for _, ws := range wb.Worksheets {
 		ws.Modified = false
@@ -961,19 +1073,41 @@ func workbookRelsNextID(worksheets []*Worksheet, hasSST, hasStyles bool) int {
 	return n
 }
 
-func generateWorkbookXML(worksheets []*Worksheet, hasSST, hasStyles bool, pivotCaches []workbookPivotCache) (string, error) {
+func generateWorkbookXML(wb *Workbook, hasSST, hasStyles bool, pivotCaches []workbookPivotCache) (string, error) {
+	worksheets := wb.Worksheets
+	// Loaded sheets keep their original sheetId; sheets added at runtime
+	// get the lowest unused positive id so identities never collide or
+	// shift (definedNames and external references key off sheet identity).
+	usedIDs := make(map[string]bool, len(worksheets))
+	for _, ws := range worksheets {
+		if ws.sheetID != "" {
+			usedIDs[ws.sheetID] = true
+		}
+	}
+	nextID := 1
 	sheets := make([]outSheet, 0, len(worksheets))
 	for i, ws := range worksheets {
+		sid := ws.sheetID
+		if sid == "" {
+			for usedIDs[strconv.Itoa(nextID)] {
+				nextID++
+			}
+			sid = strconv.Itoa(nextID)
+			usedIDs[sid] = true
+		}
 		sheets = append(sheets, outSheet{
 			Name:    ws.Name,
-			SheetID: strconv.Itoa(i + 1),
+			SheetID: sid,
 			RID:     fmt.Sprintf("rId%d", i+1),
 		})
 	}
 
-	wb := outWorkbookXML{
-		R:      "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-		Sheets: outSheets{Sheet: sheets},
+	wbOut := outWorkbookXML{
+		R:            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+		BookViews:    wb.bookViewsXML,
+		Sheets:       outSheets{Sheet: sheets},
+		DefinedNames: wb.definedNamesXML,
+		CalcPr:       wb.calcPrXML,
 	}
 	if len(pivotCaches) > 0 {
 		pc := &outPivotCaches{Caches: make([]outPivotCacheRef, len(pivotCaches))}
@@ -984,10 +1118,10 @@ func generateWorkbookXML(worksheets []*Worksheet, hasSST, hasStyles bool, pivotC
 				RID:     fmt.Sprintf("rId%d", rid+k),
 			}
 		}
-		wb.PivotCaches = pc
+		wbOut.PivotCaches = pc
 	}
 
-	return marshalXML(wb)
+	return marshalXML(wbOut)
 }
 
 // ---------------------------------------------------------------------------
@@ -1040,7 +1174,11 @@ type rowCell struct {
 	cell *Cell
 }
 
-func generateSheetXML(ws *Worksheet, ssIndex map[string]int) (string, error) {
+// generateSheetXML renders a worksheet part. ridMap maps original rIds of
+// preserved unmodeled relationships (vmlDrawing, printerSettings, …) to
+// the freshly assigned ids in the regenerated sheet .rels; cached raw
+// elements carrying an r:id are patched through it.
+func generateSheetXML(ws *Worksheet, ssIndex map[string]int, ridMap map[string]string) (string, error) {
 	// Group cells by row, parsing each A1 reference exactly once.
 	rows := make(map[int][]rowCell)
 	for _, c := range ws.cells.All() {
@@ -1084,13 +1222,29 @@ func generateSheetXML(ws *Worksheet, ssIndex map[string]int) (string, error) {
 		outRows = append(outRows, or)
 	}
 
+	// Re-emit unmodeled sheet-level elements cached at load, patching
+	// r:id references to the ids assigned by the regenerated .rels part.
+	patchRID := func(rawXML string) string {
+		old := rawRelID(rawXML)
+		if old == "" {
+			return rawXML
+		}
+		if nid, ok := ridMap[old]; ok && nid != old {
+			return strings.Replace(rawXML, `r:id="`+old+`"`, `r:id="`+nid+`"`, 1)
+		}
+		return rawXML
+	}
+
 	wsOut := outWorksheet{
 		SheetViews:            buildSheetViews(ws),
 		Cols:                  buildCols(ws),
 		SheetData:             outSheetData{Rows: outRows},
+		SheetProtection:       ws.sheetProtectionXML,
 		ConditionalFormatting: buildConditionalFormattings(ws.ConditionalFormattings),
 		DataValidations:       buildDataValidations(ws.DataValidations),
 		Hyperlinks:            buildHyperlinks(ws),
+		PrintSettings:         ws.printOptionsXML + ws.pageMarginsXML + patchRID(ws.pageSetupXML),
+		LegacyDrawing:         patchRID(ws.legacyDrawingXML) + patchRID(ws.legacyDrawingHFXML),
 		TableParts:            buildTableParts(ws.Tables),
 	}
 	if ws.AutoFilterRange != "" {
@@ -1107,6 +1261,62 @@ func generateSheetXML(ws *Worksheet, ssIndex map[string]int) (string, error) {
 		wsOut.Drawing = &outDrawingRef{RID: drawingRID(ws.Tables)}
 	}
 	return marshalXML(wsOut)
+}
+
+// rawRelID extracts the r:id attribute value from a raw XML element, or ""
+// when it carries none. Excel consistently uses the "r:" prefix for the
+// relationship namespace on these elements.
+func rawRelID(rawXML string) string {
+	const marker = `r:id="`
+	i := strings.Index(rawXML, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := rawXML[i+len(marker):]
+	j := strings.IndexByte(rest, '"')
+	if j < 0 {
+		return ""
+	}
+	return rest[:j]
+}
+
+// preserveUnmodeledParts copies a preserved part and everything reachable
+// through its own relationships (e.g. a vmlDrawing's images) from the
+// sheet's cached parts into the output plan and companion cache, so
+// unmodeled companions survive sheet regeneration.
+func preserveUnmodeledParts(cached map[string][]byte, start string, plan *packagePlan, companions map[string][]byte) {
+	seen := make(map[string]bool)
+	var walk func(p string)
+	walk = func(p string) {
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		if data, ok := cached[p]; ok {
+			plan.addCached(p, data)
+			companions[p] = data
+		}
+		relP := relsPathFor(p)
+		data, ok := cached[relP]
+		if !ok {
+			return
+		}
+		plan.addCached(relP, data)
+		companions[relP] = data
+		var rl xmlRelationships
+		if xml.Unmarshal(data, &rl) != nil {
+			return
+		}
+		for _, r := range rl.Rels {
+			if r.TargetMode == "External" {
+				continue
+			}
+			if tp := resolvePartPath(p, r.Target); tp != "" {
+				walk(tp)
+			}
+		}
+	}
+	walk(start)
 }
 
 // buildSheetViews emits the <sheetViews> block with a frozen <pane> when
@@ -1202,8 +1412,14 @@ func cellToOutCell(c *Cell, ssIndex map[string]int) outCell {
 		S:   c.StyleID,
 	}
 
-	if c.Formula != "" {
-		oc.F = c.Formula
+	hasFormula := c.Formula != "" || c.fType != ""
+	if hasFormula {
+		of := &outFormula{Text: c.Formula, T: c.fType, Ref: c.fRef}
+		if c.fType == "shared" {
+			si := c.fSI
+			of.SI = &si
+		}
+		oc.F = of
 	}
 
 	switch v := c.Value.(type) {
@@ -1221,8 +1437,12 @@ func cellToOutCell(c *Cell, ssIndex map[string]int) outCell {
 		}
 
 	case string:
-		idx, ok := ssIndex[v]
-		if ok {
+		if hasFormula {
+			// Cached string result of a formula: Excel writes these
+			// inline as t="str", not through the shared-string table.
+			oc.T = "str"
+			oc.V = v
+		} else if idx, ok := ssIndex[v]; ok {
 			oc.T = "s"
 			oc.V = strconv.Itoa(idx)
 		} else {
@@ -1238,9 +1458,22 @@ func cellToOutCell(c *Cell, ssIndex map[string]int) outCell {
 	case int64:
 		oc.V = strconv.FormatInt(v, 10)
 	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			// "NaN"/"+Inf" are not valid xsd:double lexical forms and Excel
+			// rejects files containing them; store a #NUM! error instead.
+			oc.T = "e"
+			oc.V = string(ErrNum)
+			return oc
+		}
 		oc.V = strconv.FormatFloat(v, 'g', -1, 64)
 	case float32:
-		oc.V = strconv.FormatFloat(float64(v), 'g', -1, 32)
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			oc.T = "e"
+			oc.V = string(ErrNum)
+			return oc
+		}
+		oc.V = strconv.FormatFloat(f, 'g', -1, 32)
 
 	case ErrorValue:
 		// Excel error value — stored as t="e" with the error code in <v>.
@@ -1290,6 +1523,9 @@ func buildSharedStrings(wb *Workbook) ([]string, map[string]int) {
 			if !ok {
 				continue
 			}
+			if c.Formula != "" || c.fType != "" {
+				continue // formula results are written inline as t="str"
+			}
 			if _, exists := index[s]; exists {
 				continue
 			}
@@ -1309,17 +1545,52 @@ func buildSharedStrings(wb *Workbook) ([]string, map[string]int) {
 	return table, index
 }
 
-func generateSSTXML(table []string) (string, error) {
-	items := make([]outSI, len(table))
-	for i, s := range table {
-		items[i] = outSI{T: s}
+// generateSSTXML renders the shared-string table. Entries carried over
+// from a loaded file are re-emitted from their cached raw XML (keeping
+// rich-text runs, phonetic hints, and xml:space attributes intact); only
+// strings added since the load are marshaled fresh. The second return
+// value is the raw block list for the new table, to be cached after a
+// successful save.
+func generateSSTXML(wb *Workbook, table []string) (string, []string, error) {
+	base := 0
+	if len(wb.sstSI) == len(wb.sstBase) && len(table) >= len(wb.sstBase) {
+		prefixOK := true
+		for i, s := range wb.sstBase {
+			if table[i] != s {
+				prefixOK = false
+				break
+			}
+		}
+		if prefixOK {
+			base = len(wb.sstSI)
+		}
 	}
+
+	var inner strings.Builder
+	blocks := make([]string, 0, len(table))
+	for _, si := range wb.sstSI[:base] {
+		inner.WriteString(si)
+		blocks = append(blocks, si)
+	}
+	for _, s := range table[base:] {
+		raw, err := xml.Marshal(outSI{Space: spaceAttr(s), T: s})
+		if err != nil {
+			return "", nil, fmt.Errorf("shared string marshal failed: %w", err)
+		}
+		inner.Write(raw)
+		blocks = append(blocks, string(raw))
+	}
+
 	sst := outSST{
 		Count:       len(table),
 		UniqueCount: len(table),
-		Items:       items,
+		Inner:       inner.String(),
 	}
-	return marshalXML(sst)
+	xmlStr, err := marshalXML(sst)
+	if err != nil {
+		return "", nil, err
+	}
+	return xmlStr, blocks, nil
 }
 
 // ---------------------------------------------------------------------------

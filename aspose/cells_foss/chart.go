@@ -39,6 +39,18 @@ type Chart struct {
 	// Name is the internal name used in drawing XML.
 	Name string
 
+	// BarDir selects the direction of bar charts: "col" (vertical, the
+	// default) or "bar" (horizontal). Ignored by other chart types.
+	BarDir string
+
+	// Grouping selects the bar chart grouping: "clustered" (the default),
+	// "stacked", or "percentStacked". Ignored by other chart types.
+	Grouping string
+
+	// GapWidth is the gap between bar categories in percent of the bar
+	// width; 0 writes Excel's default (150). Ignored by other chart types.
+	GapWidth int
+
 	// XAxis configures the category axis (scatter: the bottom value
 	// axis). Nil uses Excel defaults. Ignored by pie charts.
 	XAxis *ChartAxis
@@ -130,15 +142,39 @@ func (ws *Worksheet) AddChart(chart *Chart) error {
 	if chart == nil {
 		return fmt.Errorf("cells_foss: Chart is nil")
 	}
+	switch chart.Type {
+	case ChartTypeBar, ChartTypeLine, ChartTypePie, ChartTypeScatter, ChartTypeArea:
+	default:
+		return fmt.Errorf("cells_foss: unsupported chart type %q", chart.Type)
+	}
 	if len(chart.Series) == 0 {
 		return fmt.Errorf("cells_foss: Chart must have at least one series")
+	}
+	for i, ser := range chart.Series {
+		if ser == nil || (ser.Values == "" && ser.Categories == "") {
+			return fmt.Errorf("cells_foss: chart series %d has no data ranges", i)
+		}
 	}
 	if chart.Width <= 0 || chart.Height <= 0 {
 		return fmt.Errorf("cells_foss: Chart width and height must be positive")
 	}
 
-	// Auto-assign a unique name.
-	chart.Name = fmt.Sprintf("Chart %d", len(ws.Charts)+1)
+	// Auto-assign a unique name when the caller did not set one. The
+	// counter skips names already in use so removals cannot produce
+	// duplicates.
+	if chart.Name == "" {
+		used := make(map[string]bool, len(ws.Charts))
+		for _, existing := range ws.Charts {
+			used[existing.Name] = true
+		}
+		for n := len(ws.Charts) + 1; ; n++ {
+			name := fmt.Sprintf("Chart %d", n)
+			if !used[name] {
+				chart.Name = name
+				break
+			}
+		}
+	}
 
 	ws.Charts = append(ws.Charts, chart)
 	ws.Modified = true

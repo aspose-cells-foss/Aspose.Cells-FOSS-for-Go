@@ -80,12 +80,60 @@ type Worksheet struct {
 	// …). Unmodified sheets re-emit these verbatim so relationships and
 	// rIds in the cached sheet XML stay valid.
 	cachedParts map[string][]byte
+
+	// partPath is the package path this sheet's XML part was loaded from
+	// (e.g. "xl/worksheets/sheet3.xml"). Feature parts (tables, drawings,
+	// charts, pivot tables) are discovered through this path's .rels file
+	// rather than a position-derived name, because Excel does not rename
+	// sheet parts after deletions or reordering.
+	partPath string
+
+	// sheetID is the workbook.xml sheetId attribute as loaded (decimal
+	// string). Preserving it keeps sheet identity stable across edits;
+	// sheets created via AddWorksheet have an empty sheetID and are
+	// assigned an unused id at save time.
+	sheetID string
+
+	// Raw XML of unmodeled sheet-level elements cached on load. When the
+	// sheet is modified and its XML regenerated, these are re-emitted
+	// verbatim (with relationship ids patched to the regenerated .rels) so
+	// editing one cell does not delete the sheet's protection, print
+	// setup, or legacy comment drawings.
+	sheetProtectionXML string
+	printOptionsXML    string
+	pageMarginsXML     string
+	pageSetupXML       string
+	legacyDrawingXML   string
+	legacyDrawingHFXML string
+
+	// unmodeledRels lists the sheet relationships pointing at parts the
+	// saver does not regenerate (comments, vmlDrawing, printerSettings,
+	// …), with their original rIds and resolved package paths.
+	unmodeledRels []unmodeledRel
+}
+
+// unmodeledRel is a preserved sheet relationship toward a part the library
+// does not model. The parts themselves are kept in Worksheet.cachedParts
+// and re-emitted verbatim alongside the regenerated sheet.
+type unmodeledRel struct {
+	id     string // original rId in the loaded sheet rels
+	typ    string // relationship Type URI
+	target string // resolved package path, e.g. "xl/comments/comments1.xml"
 }
 
 // Cells returns the Cells collection for this worksheet, enabling cell-level
 // read and write operations via A1-style references.
 func (ws *Worksheet) Cells() *Cells {
 	return ws.cells
+}
+
+// parentWorkbook returns the Workbook owning this worksheet, or nil when the
+// sheet's cell collection is not wired to a workbook.
+func (ws *Worksheet) parentWorkbook() *Workbook {
+	if ws == nil || ws.cells == nil {
+		return nil
+	}
+	return ws.cells.wb
 }
 
 // AddWorksheet appends a new worksheet with the given name to the workbook
@@ -116,9 +164,39 @@ func (wb *Workbook) AddWorksheet(name string) (*Worksheet, error) {
 	return ws, nil
 }
 
+// RenameWorksheet changes the name of the worksheet at the given index.
+// The new name must satisfy the same Excel naming rules as AddWorksheet
+// and must not collide with the other sheets of the workbook. Renaming
+// marks the workbook modified so workbook.xml is regenerated on save.
+//
+// Note: formulas, defined names, and chart series that reference the old
+// sheet name are not rewritten — Excel updates those references during a
+// rename, while this library preserves their text verbatim.
+func (wb *Workbook) RenameWorksheet(index int, newName string) error {
+	if wb == nil {
+		return fmt.Errorf("cells_foss: workbook is nil")
+	}
+	if index < 0 || index >= len(wb.Worksheets) {
+		return fmt.Errorf("cells_foss: worksheet index %d out of range", index)
+	}
+	ws := wb.Worksheets[index]
+	if err := wb.validateSheetNameExcept(newName, ws); err != nil {
+		return err
+	}
+	ws.Name = newName
+	wb.Modified = true
+	return nil
+}
+
 // validateSheetName checks Excel's worksheet naming rules against the name
 // and the sheets currently in the workbook.
 func (wb *Workbook) validateSheetName(name string) error {
+	return wb.validateSheetNameExcept(name, nil)
+}
+
+// validateSheetNameExcept is validateSheetName with the duplicate check
+// skipping the sheet being renamed (except may be nil).
+func (wb *Workbook) validateSheetNameExcept(name string, except *Worksheet) error {
 	if name == "" {
 		return fmt.Errorf("cells_foss: worksheet name is empty")
 	}
@@ -135,6 +213,9 @@ func (wb *Workbook) validateSheetName(name string) error {
 		return fmt.Errorf("cells_foss: worksheet name %q is reserved by Excel", name)
 	}
 	for _, ws := range wb.Worksheets {
+		if ws == except {
+			continue
+		}
 		if strings.EqualFold(ws.Name, name) {
 			return fmt.Errorf("cells_foss: a worksheet named %q already exists", name)
 		}

@@ -127,7 +127,9 @@ func buildEncryptedPackageStream(encPkg []byte, origSize uint64) []byte {
 //	Sectors [f..f+d):    DIFAT sectors (only when f > 109)
 //	Then:                Directory sector(s)
 //	Then:                Mini-FAT sector(s)
-//	Then:                Mini-stream data (EncryptionInfo, < 4096 bytes)
+//	Then:                Mini-stream data (streams < 4096 bytes)
+//	Then:                EncryptionInfo data (regular sectors, only when
+//	                       the stream reaches the mini-stream cutoff)
 //	Then:                EncryptedPackage data (regular sectors)
 func writeCFBContainer(infoStream, pkgStream []byte) ([]byte, error) {
 	// Determine which streams go in the mini-stream (< 4096 bytes).
@@ -148,7 +150,14 @@ func writeCFBContainer(infoStream, pkgStream []byte) ([]byte, error) {
 		miniFATSectors = (miniFATEntries*4 + cfbSectorSize3 - 1) / cfbSectorSize3
 	}
 
-	// Regular sectors for EncryptedPackage (if not in mini-stream).
+	// Regular sectors for streams not stored in the mini-stream. Today the
+	// EncryptionInfo XML is always far below the cutoff, but if it ever
+	// reaches it, the stream needs regular sectors of its own — silently
+	// skipping the data would leave a directory entry pointing at nothing.
+	infoSectors := 0
+	if !infoInMiniStream {
+		infoSectors = (len(infoStream) + cfbSectorSize3 - 1) / cfbSectorSize3
+	}
 	pkgSectors := 0
 	if !pkgInMiniStream {
 		pkgSectors = (len(pkgStream) + cfbSectorSize3 - 1) / cfbSectorSize3
@@ -157,7 +166,7 @@ func writeCFBContainer(infoStream, pkgStream []byte) ([]byte, error) {
 	// Directory: 1 sector (4 entries, we use 3).
 	dirSectors := 1
 
-	totalDataSectors := dirSectors + miniFATSectors + miniStreamSectors + pkgSectors
+	totalDataSectors := dirSectors + miniFATSectors + miniStreamSectors + infoSectors + pkgSectors
 
 	// FAT sizing is a fixed point: FAT sectors cover every sector in the
 	// file (including FAT and DIFAT sectors), and once more than 109 FAT
@@ -192,6 +201,8 @@ func writeCFBContainer(infoStream, pkgStream []byte) ([]byte, error) {
 	sectorIdx += miniFATSectors
 	miniStreamStart := sectorIdx
 	sectorIdx += miniStreamSectors
+	infoStart := sectorIdx
+	sectorIdx += infoSectors
 	pkgStart := sectorIdx
 	sectorIdx += pkgSectors
 	totalSectors := sectorIdx
@@ -210,6 +221,7 @@ func writeCFBContainer(infoStream, pkgStream []byte) ([]byte, error) {
 	writeChain(fat, dirStart, dirSectors)
 	writeChain(fat, miniFATStart, miniFATSectors)
 	writeChain(fat, miniStreamStart, miniStreamSectors)
+	writeChain(fat, infoStart, infoSectors)
 	writeChain(fat, pkgStart, pkgSectors)
 
 	// Build Mini-FAT: chains for streams within the mini-stream.
@@ -239,22 +251,29 @@ func writeCFBContainer(infoStream, pkgStream []byte) ([]byte, error) {
 		dirEntries[0].StartSector = cfbEndOfChain
 	}
 
-	// Entry 1: EncryptionInfo stream.
+	// Entry 1: EncryptionInfo stream. It is the root of the sibling tree, so
+	// it must be black ([MS-CFB] 2.6.1 red-black tree properties).
 	writeDirName(&dirEntries[1], "EncryptionInfo")
 	dirEntries[1].NameSize = uint16(len("EncryptionInfo")*2 + 2)
-	dirEntries[1].Type = 2 // stream
-	dirEntries[1].Color = 1
+	dirEntries[1].Type = 2  // stream
+	dirEntries[1].Color = 1 // black
 	dirEntries[1].LeftSiblingID = cfbFreeSect
 	dirEntries[1].RightSiblingID = 2
 	dirEntries[1].ChildID = cfbFreeSect
-	dirEntries[1].StartSector = 0 // first mini-sector
+	if infoInMiniStream {
+		dirEntries[1].StartSector = 0 // first mini-sector
+	} else {
+		dirEntries[1].StartSector = uint32(infoStart) // regular sector
+	}
 	dirEntries[1].Size = uint64(len(infoStream))
 
-	// Entry 2: EncryptedPackage stream.
+	// Entry 2: EncryptedPackage stream. It is the red right child of the
+	// black EncryptionInfo root; coloring it red keeps both paths at equal
+	// black height (nil leaves count as black), satisfying [MS-CFB] 2.6.1.
 	writeDirName(&dirEntries[2], "EncryptedPackage")
 	dirEntries[2].NameSize = uint16(len("EncryptedPackage")*2 + 2)
-	dirEntries[2].Type = 2 // stream
-	dirEntries[2].Color = 1
+	dirEntries[2].Type = 2  // stream
+	dirEntries[2].Color = 0 // red
 	dirEntries[2].LeftSiblingID = cfbFreeSect
 	dirEntries[2].RightSiblingID = cfbFreeSect
 	dirEntries[2].ChildID = cfbFreeSect
@@ -368,6 +387,11 @@ func writeCFBContainer(infoStream, pkgStream []byte) ([]byte, error) {
 		if pkgInMiniStream {
 			copy(out[msOff+infoMiniSectors*cfbMiniSectorSize:], pkgStream)
 		}
+	}
+
+	// Write EncryptionInfo data (regular sectors) if not in mini-stream.
+	if !infoInMiniStream && infoSectors > 0 {
+		copy(out[cfbHeaderSize+infoStart*cfbSectorSize3:], infoStream)
 	}
 
 	// Write package data (EncryptedPackage) if not in mini-stream.
@@ -815,9 +839,11 @@ func readCFBEncrypted(data []byte) (infoXML, encPkg []byte, origSize uint64, err
 
 	// EncryptionInfo: spec files carry an 8-byte header (version + reserved
 	// 0x40) before the XML; files from earlier versions of this library had
-	// only the 4-byte version, so the XML starts with '<' at offset 4.
+	// only the 4-byte version, so the XML starts with '<' at offset 4. The
+	// stream may be arbitrarily short in a hostile container, so every index
+	// is length-guarded before use.
 	skip := 8
-	if infoStream[4] == '<' {
+	if len(infoStream) >= 5 && infoStream[4] == '<' {
 		skip = 4
 	}
 	if len(infoStream) <= skip {

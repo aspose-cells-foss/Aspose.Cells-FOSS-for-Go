@@ -14,20 +14,38 @@ import (
 type Cell struct {
 	XMLName xml.Name `xml:"c"`
 	Ref     string   `xml:"r,attr"`
-	StyleID int      `xml:"s,attr,omitempty"`
+	// StyleID is the index of the cell's style in the workbook's style
+	// table. Assigning it directly does NOT mark the workbook modified, so
+	// the change is silently dropped by Save when nothing else is dirty —
+	// use SetStyle instead.
+	StyleID int `xml:"s,attr,omitempty"`
 	// Value holds the cell's data. After loading, numeric cells contain
 	// float64, boolean cells contain bool, and string cells contain string.
 	//
 	// Deprecated: Use AsFloat64, AsInt, or AsString for type-safe access.
 	// The concrete type of Value may vary (e.g. float64 for numeric cells
 	// loaded from .xlsx), so direct type assertions like Value.(string)
-	// may panic.
-	Value   interface{} `xml:"v,omitempty"`
-	Formula string      `xml:"f,omitempty"`
+	// may panic. Assigning Value directly also does NOT mark the workbook
+	// modified — use Cells.Set instead.
+	Value interface{} `xml:"v,omitempty"`
+	// Formula holds the cell's formula text without the leading "=".
+	// Assigning it directly does NOT mark the workbook modified and leaves
+	// any shared/array formula metadata from the loaded file stale — use
+	// SetFormula instead.
+	Formula string `xml:"f,omitempty"`
 
 	// cells is a back-reference to the owning Cells collection, used by
 	// SetStyle / GetStyle to access the Workbook-level style registry.
 	cells *Cells
+
+	// Formula metadata preserved from loaded files. Shared formulas keep
+	// their group (fType "shared", fSI group index, fRef range on the
+	// master) so the <f> attributes are re-emitted verbatim on save;
+	// slave cells have an empty Formula but a cached Value. Array
+	// formulas keep fType "array" and fRef.
+	fType string
+	fSI   int
+	fRef  string
 }
 
 // AsFloat64 returns the cell value as float64.
@@ -122,9 +140,13 @@ func (c *Cell) GetStyle() *Style {
 // SetFormula stores a formula expression in this cell and marks the owning
 // worksheet and workbook as modified.  The formula is written as-is into the
 // <f> element during save; no parsing or validation is performed at write
-// time.
+// time.  Any shared/array formula metadata inherited from a loaded file is
+// reset — the cell becomes a normal (non-shared) formula cell.
 func (c *Cell) SetFormula(formula string) {
 	c.Formula = formula
+	c.fType = ""
+	c.fSI = 0
+	c.fRef = ""
 	c.markModified()
 }
 

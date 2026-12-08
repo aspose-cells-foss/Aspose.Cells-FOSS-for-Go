@@ -22,6 +22,17 @@ type Table struct {
 	// (e.g. "TableStyleMedium9").  Excel ships with many predefined styles;
 	// an empty string means the default style.
 	StyleName string
+
+	// Columns holds one name per table column, as loaded from (or saved to)
+	// the tableColumns block. When the table has a header row the saver
+	// prefers the actual header cell text — Excel requires column names to
+	// match the header row — and Columns serves header-less tables or acts
+	// as the fallback when header cells are empty or duplicated.
+	Columns []string
+
+	// TotalsRowCount mirrors the totalsRowCount attribute (0 = no totals
+	// row) and round-trips through save/load.
+	TotalsRowCount int
 }
 
 // NewTable creates a Table value initialised with sensible defaults.
@@ -40,8 +51,25 @@ func NewTable(name, rangeRef string) *Table {
 // and returns it for further configuration. Table names must be unique
 // across the whole workbook, so numbering skips names already used on other
 // sheets.
-func (ws *Worksheet) AddTable(rangeRef string) *Table {
-	t := NewTable(ws.nextTableName(), rangeRef)
+//
+// The range is normalized to canonical A1 form. nil is returned — and no
+// table is added — when the range is malformed, lies outside the sheet
+// area, or overlaps an existing table on this sheet (Excel rejects
+// overlapping tables).
+func (ws *Worksheet) AddTable(ref string) *Table {
+	c1, r1, c2, r2, err := parseA1Range(ref)
+	if err != nil {
+		return nil
+	}
+	norm := rangeRef(c1, r1, c2, r2)
+	for _, existing := range ws.Tables {
+		if ec1, er1, ec2, er2, err := parseA1Range(existing.Range); err == nil {
+			if c1 <= ec2 && ec1 <= c2 && r1 <= er2 && er1 <= r2 {
+				return nil // overlaps an existing table
+			}
+		}
+	}
+	t := NewTable(ws.nextTableName(), norm)
 	ws.Tables = append(ws.Tables, t)
 	ws.Modified = true
 	if ws.cells != nil && ws.cells.wb != nil {

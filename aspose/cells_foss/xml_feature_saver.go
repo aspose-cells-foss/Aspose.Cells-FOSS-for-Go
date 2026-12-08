@@ -15,15 +15,26 @@ import (
 type outStyleSheet struct {
 	XMLName xml.Name `xml:"http://schemas.openxmlformats.org/spreadsheetml/2006/main styleSheet"`
 	// ECMA-376 orders numFmts first, ahead of fonts.
-	NumFmts      *outNumFmts `xml:"numFmts,omitempty"`
-	Fonts        outFonts    `xml:"fonts"`
-	Fills        outFills    `xml:"fills"`
-	Borders      outBorders  `xml:"borders"`
-	CellStyleXfs outCellXfs  `xml:"cellStyleXfs"`
-	CellXfs      outCellXfs  `xml:"cellXfs"`
+	NumFmts *outNumFmts `xml:"numFmts,omitempty"`
+	// The table fields mix cached raw entries from the loaded file with
+	// freshly marshaled ones (see generateStylesXML), so they are emitted
+	// through outRawTable / innerxml instead of typed slices.
+	Fonts        outRawTable `xml:"fonts"`
+	Fills        outRawTable `xml:"fills"`
+	Borders      outRawTable `xml:"borders"`
+	CellStyleXfs string      `xml:",innerxml"`
+	CellXfs      outRawTable `xml:"cellXfs"`
+	CellStyles   string      `xml:",innerxml"`
 	// The <dxfs> block is injected as raw XML after marshaling (see
 	// generateStylesXML) so cached entries from the loaded file can be
 	// preserved verbatim ahead of freshly built ones.
+}
+
+// outRawTable emits a stylesheet table: Count plus concatenated raw entry
+// XML (cached entries verbatim, fresh entries marshaled individually).
+type outRawTable struct {
+	Count int    `xml:"count,attr"`
+	Inner string `xml:",innerxml"`
 }
 
 type outNumFmts struct {
@@ -47,25 +58,21 @@ type outDxf struct {
 	Border    *outBorder `xml:"border,omitempty"`
 }
 
-type outFonts struct {
-	Count int       `xml:"count,attr"`
-	Fonts []outFont `xml:"font"`
-}
-
+// outFont serves both the styles font table (where sz/name are always
+// present) and DXF fonts, where only the properties the rule actually
+// overrides may be written — an unconditional <sz val="0"/> violates
+// ST_FontSize (minExclusive 0).
 type outFont struct {
-	Sz    outVal    `xml:"sz"`
-	Name  outVal    `xml:"name"`
-	Color *outColor `xml:"color,omitempty"`
-	B     *outEmpty `xml:"b,omitempty"`
-	I     *outEmpty `xml:"i,omitempty"`
-}
-
-type outFills struct {
-	Count int       `xml:"count,attr"`
-	Fills []outFill `xml:"fill"`
+	XMLName xml.Name  `xml:"font"`
+	Sz      *outVal   `xml:"sz,omitempty"`
+	Name    *outVal   `xml:"name,omitempty"`
+	Color   *outColor `xml:"color,omitempty"`
+	B       *outEmpty `xml:"b,omitempty"`
+	I       *outEmpty `xml:"i,omitempty"`
 }
 
 type outFill struct {
+	XMLName     xml.Name        `xml:"fill"`
 	PatternFill *outPatternFill `xml:"patternFill"`
 }
 
@@ -74,28 +81,20 @@ type outPatternFill struct {
 	FgColor     *outColor `xml:"fgColor,omitempty"`
 }
 
-type outBorders struct {
-	Count   int         `xml:"count,attr"`
-	Borders []outBorder `xml:"border"`
-}
-
 type outBorder struct {
-	Left   *outBorderSide `xml:"left"`
-	Right  *outBorderSide `xml:"right"`
-	Top    *outBorderSide `xml:"top"`
-	Bottom *outBorderSide `xml:"bottom"`
+	XMLName xml.Name       `xml:"border"`
+	Left    *outBorderSide `xml:"left"`
+	Right   *outBorderSide `xml:"right"`
+	Top     *outBorderSide `xml:"top"`
+	Bottom  *outBorderSide `xml:"bottom"`
 }
 
 type outBorderSide struct {
 	Style string `xml:"style,attr,omitempty"`
 }
 
-type outCellXfs struct {
-	Count int     `xml:"count,attr"`
-	Xfs   []outXf `xml:"xf"`
-}
-
 type outXf struct {
+	XMLName           xml.Name  `xml:"xf"`
 	NumFmtId          int       `xml:"numFmtId,attr"`
 	FontId            int       `xml:"fontId,attr"`
 	FillId            int       `xml:"fillId,attr"`
@@ -120,7 +119,36 @@ type outVal struct {
 }
 
 type outColor struct {
-	RGB string `xml:"rgb,attr,omitempty"`
+	RGB     string  `xml:"rgb,attr,omitempty"`
+	Theme   *int    `xml:"theme,attr"`
+	Tint    float64 `xml:"tint,attr,omitempty"`
+	Indexed *int    `xml:"indexed,attr"`
+}
+
+// newOutColor converts a Style color string into an outColor. Besides ARGB
+// hex it understands the "theme:N[:tint]" and "indexed:N" encodings that
+// resolveColor produces on load, so theme-based colors (which nearly every
+// Excel-authored file uses for its default font) survive regeneration
+// instead of being written as schema-invalid rgb values.
+func newOutColor(color string) *outColor {
+	if rest, ok := strings.CutPrefix(color, "theme:"); ok {
+		themeStr, tintStr, _ := strings.Cut(rest, ":")
+		if theme, err := strconv.Atoi(themeStr); err == nil {
+			oc := &outColor{Theme: &theme}
+			if tintStr != "" {
+				if tint, err := strconv.ParseFloat(tintStr, 64); err == nil {
+					oc.Tint = tint
+				}
+			}
+			return oc
+		}
+	}
+	if rest, ok := strings.CutPrefix(color, "indexed:"); ok {
+		if indexed, err := strconv.Atoi(rest); err == nil {
+			return &outColor{Indexed: &indexed}
+		}
+	}
+	return &outColor{RGB: color}
 }
 
 type outEmpty struct{}
@@ -130,29 +158,141 @@ type outEmpty struct{}
 // ======================================================================
 
 // generateStylesXML produces the content of xl/styles.xml from the
-// Workbook's style registry.  Every Style is decomposed into its
-// constituent parts (font, fill, border, alignment), the parts are
-// deduplicated into the OOXML tables, and a <cellXfs> entry is emitted
-// that references the correct table indices.
+// Workbook's style registry. Entries loaded from a file are re-emitted
+// from their cached raw XML at their original indices, so formatting the
+// model does not carry (underline, strikethrough, gradient fills, border
+// styles and colors, indents, rotation, …) survives regeneration; styles
+// registered after the load are decomposed into font/fill/border/alignment
+// entries appended after the cached ones. Fresh workbooks (no cache) are
+// built entirely from the model.
 func generateStylesXML(wb *Workbook) (string, error) {
 	if len(wb.styles) == 0 {
 		return "", nil
 	}
 
-	// ---- Font table ----
-	fontTable, fontIndex := buildFontTable(wb.styles)
+	// base is the number of leading wb.styles entries backed by cached raw
+	// cellXfs entries. Any inconsistency falls back to a full rebuild.
+	base := wb.stylesBaseCount
+	if base > len(wb.styles) || len(wb.cellXfsRaw) != base ||
+		(base > 0 && (len(wb.fontsRaw) == 0 || len(wb.fillsRaw) == 0 || len(wb.bordersRaw) == 0 ||
+			len(wb.stylePartIDs) != base)) {
+		base = 0
+	}
+	fresh := wb.styles[base:]
 
-	// ---- Fill table ----
-	fillTable, fillIndex := buildFillTable(wb.styles)
-
-	// ---- Border table ----
-	borderTable, borderIndex := buildBorderTable(wb.styles)
-
-	// ---- cellXfs ----
 	numFmts := newNumFmtAllocator()
-	xfCount := len(wb.styles)
-	cellXfs := make([]outXf, xfCount)
-	for i, st := range wb.styles {
+	numFmts.seed(wb.customNumFmts)
+
+	// ---- Font table: cached raw entries first, then model-built ones ----
+	fontIndex := make(map[string]int)
+	for i := 0; i < base; i++ {
+		if k := fontKey(wb.styles[i].Font); !containsKey(fontIndex, k) {
+			fontIndex[k] = wb.stylePartIDs[i].font
+		}
+	}
+	var freshFonts []outFont
+	for _, st := range fresh {
+		k := fontKey(st.Font)
+		if containsKey(fontIndex, k) {
+			continue
+		}
+		fontIndex[k] = len(wb.fontsRaw) + len(freshFonts)
+		f := outFont{
+			Sz:   &outVal{Val: strconv.FormatFloat(st.Font.Size, 'f', -1, 64)},
+			Name: &outVal{Val: st.Font.Name},
+		}
+		if st.Font.Bold {
+			f.B = &outEmpty{}
+		}
+		if st.Font.Italic {
+			f.I = &outEmpty{}
+		}
+		if st.Font.Color != "" && st.Font.Color != "FF000000" {
+			f.Color = newOutColor(st.Font.Color)
+		}
+		freshFonts = append(freshFonts, f)
+	}
+	if len(wb.fontsRaw) == 0 && len(freshFonts) == 0 {
+		// Default Calibri 11.
+		freshFonts = append(freshFonts, outFont{
+			Sz:   &outVal{Val: "11"},
+			Name: &outVal{Val: "Calibri"},
+		})
+		fontIndex[fontKey(DefaultStyle().Font)] = 0
+	}
+
+	// ---- Fill table: indices 0 and 1 are reserved (none, gray125) ----
+	fillIndex := map[string]int{
+		fillKey(&Fill{Type: FillTypeNone}):    0,
+		fillKey(&Fill{Type: FillTypeGray125}): 1,
+	}
+	for i := 0; i < base; i++ {
+		if k := fillKey(wb.styles[i].Fill); !containsKey(fillIndex, k) {
+			fillIndex[k] = wb.stylePartIDs[i].fill
+		}
+	}
+	var freshFills []outFill
+	if base == 0 {
+		freshFills = []outFill{
+			{PatternFill: &outPatternFill{PatternType: string(FillTypeNone)}},
+			{PatternFill: &outPatternFill{PatternType: string(FillTypeGray125)}},
+		}
+	}
+	for _, st := range fresh {
+		k := fillKey(st.Fill)
+		if containsKey(fillIndex, k) {
+			continue
+		}
+		fillIndex[k] = len(wb.fillsRaw) + len(freshFills)
+		fl := outFill{PatternFill: &outPatternFill{PatternType: st.Fill.Type}}
+		if st.Fill.Color != "" {
+			fl.PatternFill.FgColor = newOutColor(st.Fill.Color)
+		}
+		freshFills = append(freshFills, fl)
+	}
+
+	// ---- Border table: index 0 is reserved (no borders) ----
+	borderIndex := map[string]int{borderKey(&Border{}): 0}
+	for i := 0; i < base; i++ {
+		if k := borderKey(wb.styles[i].Border); !containsKey(borderIndex, k) {
+			borderIndex[k] = wb.stylePartIDs[i].border
+		}
+	}
+	var freshBorders []outBorder
+	if base == 0 {
+		freshBorders = []outBorder{{
+			Left:   &outBorderSide{},
+			Right:  &outBorderSide{},
+			Top:    &outBorderSide{},
+			Bottom: &outBorderSide{},
+		}}
+	}
+	for _, st := range fresh {
+		k := borderKey(st.Border)
+		if containsKey(borderIndex, k) {
+			continue
+		}
+		borderIndex[k] = len(wb.bordersRaw) + len(freshBorders)
+		side := func(on bool) *outBorderSide {
+			if on {
+				return &outBorderSide{Style: "thin"}
+			}
+			return &outBorderSide{}
+		}
+		freshBorders = append(freshBorders, outBorder{
+			Left:   side(st.Border.Left),
+			Right:  side(st.Border.Right),
+			Top:    side(st.Border.Top),
+			Bottom: side(st.Border.Bottom),
+		})
+	}
+
+	// ---- cellXfs: cached raw entries, then model-built entries ----
+	var xfInner strings.Builder
+	for _, raw := range wb.cellXfsRaw {
+		xfInner.WriteString(raw)
+	}
+	for _, st := range fresh {
 		fID := fontIndex[fontKey(st.Font)]
 		fiID := fillIndex[fillKey(st.Fill)]
 		bID := borderIndex[borderKey(st.Border)]
@@ -192,18 +332,72 @@ func generateStylesXML(wb *Workbook) (string, error) {
 			xf.Alignment = align
 		}
 
-		cellXfs[i] = xf
+		raw, err := xml.Marshal(xf)
+		if err != nil {
+			return "", fmt.Errorf("cellXfs entry marshal failed: %w", err)
+		}
+		xfInner.Write(raw)
+	}
+
+	// ---- Assemble the tables: cached raw XML plus fresh marshaled entries ----
+	joinTable := func(cached []string, freshXML [][]byte) (string, error) {
+		var b strings.Builder
+		for _, raw := range cached {
+			b.WriteString(raw)
+		}
+		for _, raw := range freshXML {
+			b.Write(raw)
+		}
+		return b.String(), nil
+	}
+	marshalAll := func(n int, at func(i int) interface{}) ([][]byte, error) {
+		out := make([][]byte, 0, n)
+		for i := 0; i < n; i++ {
+			raw, err := xml.Marshal(at(i))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, raw)
+		}
+		return out, nil
+	}
+	fontXML, err := marshalAll(len(freshFonts), func(i int) interface{} { return freshFonts[i] })
+	if err != nil {
+		return "", fmt.Errorf("font marshal failed: %w", err)
+	}
+	fillXML, err := marshalAll(len(freshFills), func(i int) interface{} { return freshFills[i] })
+	if err != nil {
+		return "", fmt.Errorf("fill marshal failed: %w", err)
+	}
+	borderXML, err := marshalAll(len(freshBorders), func(i int) interface{} { return freshBorders[i] })
+	if err != nil {
+		return "", fmt.Errorf("border marshal failed: %w", err)
+	}
+	fontsInner, err := joinTable(wb.fontsRaw, fontXML)
+	if err != nil {
+		return "", err
+	}
+	fillsInner, err := joinTable(wb.fillsRaw, fillXML)
+	if err != nil {
+		return "", err
+	}
+	bordersInner, err := joinTable(wb.bordersRaw, borderXML)
+	if err != nil {
+		return "", err
+	}
+
+	cellStyleXfs := wb.cellStyleXfsRaw
+	if cellStyleXfs == "" {
+		cellStyleXfs = `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellStyleXfs>`
 	}
 
 	ss := outStyleSheet{
-		Fonts:   outFonts{Count: len(fontTable), Fonts: fontTable},
-		Fills:   outFills{Count: len(fillTable), Fills: fillTable},
-		Borders: outBorders{Count: len(borderTable), Borders: borderTable},
-		CellStyleXfs: outCellXfs{
-			Count: 1,
-			Xfs:   []outXf{{NumFmtId: 0, FontId: 0, FillId: 0, BorderId: 0, XfId: 0}},
-		},
-		CellXfs: outCellXfs{Count: xfCount, Xfs: cellXfs},
+		Fonts:        outRawTable{Count: len(wb.fontsRaw) + len(freshFonts), Inner: fontsInner},
+		Fills:        outRawTable{Count: len(wb.fillsRaw) + len(freshFills), Inner: fillsInner},
+		Borders:      outRawTable{Count: len(wb.bordersRaw) + len(freshBorders), Inner: bordersInner},
+		CellStyleXfs: cellStyleXfs,
+		CellXfs:      outRawTable{Count: len(wb.styles), Inner: xfInner.String()},
+		CellStyles:   wb.cellStylesRaw,
 	}
 
 	// ---- DXF table ----
@@ -217,6 +411,9 @@ func generateStylesXML(wb *Workbook) (string, error) {
 	dxfTable, dxfIDs := buildDxfTable(wb.Worksheets, wb.dxfBaseCount, numFmts)
 	for rule, id := range dxfIDs {
 		rule.StyleID = id
+		// The entry now lives in the styles part about to be written (and
+		// cached right after), so later saves reuse it verbatim.
+		rule.hasDxfID = true
 	}
 	if entries := numFmts.entries(); len(entries) > 0 {
 		ss.NumFmts = &outNumFmts{Count: len(entries), NumFmts: entries}
@@ -246,119 +443,10 @@ func generateStylesXML(wb *Workbook) (string, error) {
 	return body, nil
 }
 
-// ======================================================================
-// Table builders
-// ======================================================================
-
-func buildFontTable(styles []*Style) ([]outFont, map[string]int) {
-	seen := make(map[string]int)
-	var table []outFont
-
-	for _, st := range styles {
-		key := fontKey(st.Font)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = len(table)
-
-		f := outFont{
-			Sz:   outVal{Val: strconv.FormatFloat(st.Font.Size, 'f', -1, 64)},
-			Name: outVal{Val: st.Font.Name},
-		}
-		if st.Font.Bold {
-			f.B = &outEmpty{}
-		}
-		if st.Font.Italic {
-			f.I = &outEmpty{}
-		}
-		if st.Font.Color != "" && st.Font.Color != "FF000000" {
-			f.Color = &outColor{RGB: st.Font.Color}
-		}
-		table = append(table, f)
-	}
-
-	if len(table) == 0 {
-		// Default Calibri 11.
-		table = append(table, outFont{
-			Sz:   outVal{Val: "11"},
-			Name: outVal{Val: "Calibri"},
-		})
-		seen[fontKey(DefaultStyle().Font)] = 0
-	}
-
-	return table, seen
-}
-
-func buildFillTable(styles []*Style) ([]outFill, map[string]int) {
-	// Indices 0 and 1 are reserved in OOXML.
-	table := []outFill{
-		{PatternFill: &outPatternFill{PatternType: "none"}},
-		{PatternFill: &outPatternFill{PatternType: "gray125"}},
-	}
-	seen := map[string]int{
-		fillKey(&Fill{Type: FillTypeNone}):    0,
-		fillKey(&Fill{Type: FillTypeGray125}): 1,
-	}
-
-	for _, st := range styles {
-		key := fillKey(st.Fill)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = len(table)
-
-		fl := outFill{PatternFill: &outPatternFill{PatternType: st.Fill.Type}}
-		if st.Fill.Color != "" {
-			fl.PatternFill.FgColor = &outColor{RGB: st.Fill.Color}
-		}
-		table = append(table, fl)
-	}
-	return table, seen
-}
-
-func buildBorderTable(styles []*Style) ([]outBorder, map[string]int) {
-	// Index 0: no borders.
-	table := []outBorder{{
-		Left:   &outBorderSide{},
-		Right:  &outBorderSide{},
-		Top:    &outBorderSide{},
-		Bottom: &outBorderSide{},
-	}}
-	seen := map[string]int{
-		borderKey(&Border{}): 0,
-	}
-
-	for _, st := range styles {
-		key := borderKey(st.Border)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = len(table)
-
-		b := outBorder{}
-		if st.Border.Left {
-			b.Left = &outBorderSide{Style: "thin"}
-		} else {
-			b.Left = &outBorderSide{}
-		}
-		if st.Border.Right {
-			b.Right = &outBorderSide{Style: "thin"}
-		} else {
-			b.Right = &outBorderSide{}
-		}
-		if st.Border.Top {
-			b.Top = &outBorderSide{Style: "thin"}
-		} else {
-			b.Top = &outBorderSide{}
-		}
-		if st.Border.Bottom {
-			b.Bottom = &outBorderSide{Style: "thin"}
-		} else {
-			b.Bottom = &outBorderSide{}
-		}
-		table = append(table, b)
-	}
-	return table, seen
+// containsKey reports whether the dedup index already carries the key.
+func containsKey(m map[string]int, k string) bool {
+	_, ok := m[k]
+	return ok
 }
 
 // ======================================================================
@@ -451,7 +539,10 @@ func buildDxfTable(worksheets []*Worksheet, base int, numFmts *numFmtAllocator) 
 	for _, ws := range worksheets {
 		for _, cf := range ws.ConditionalFormattings {
 			for _, rule := range cf.Rules {
-				if rule.Style == nil {
+				// Rules already backed by a cached dxf entry (loaded from
+				// a file, or assigned on a previous save) keep reusing it;
+				// rebuilding them every save would grow the block forever.
+				if rule.Style == nil || rule.hasDxfID {
 					continue
 				}
 
@@ -464,11 +555,15 @@ func buildDxfTable(worksheets []*Worksheet, base int, numFmts *numFmtAllocator) 
 				// Create new DXF element
 				dxf := outDxf{}
 
-				// Font
+				// Font: a DXF carries only the properties the rule
+				// overrides, so sz/name are written just when set.
 				if rule.Style.Font != nil {
-					font := &outFont{
-						Sz:   outVal{Val: strconv.FormatFloat(rule.Style.Font.Size, 'f', -1, 64)},
-						Name: outVal{Val: rule.Style.Font.Name},
+					font := &outFont{}
+					if rule.Style.Font.Size != 0 {
+						font.Sz = &outVal{Val: strconv.FormatFloat(rule.Style.Font.Size, 'f', -1, 64)}
+					}
+					if rule.Style.Font.Name != "" {
+						font.Name = &outVal{Val: rule.Style.Font.Name}
 					}
 					if rule.Style.Font.Bold {
 						font.B = &outEmpty{}
@@ -477,7 +572,7 @@ func buildDxfTable(worksheets []*Worksheet, base int, numFmts *numFmtAllocator) 
 						font.I = &outEmpty{}
 					}
 					if rule.Style.Font.Color != "" && rule.Style.Font.Color != "FF000000" {
-						font.Color = &outColor{RGB: rule.Style.Font.Color}
+						font.Color = newOutColor(rule.Style.Font.Color)
 					}
 					dxf.Font = font
 				}
@@ -491,7 +586,7 @@ func buildDxfTable(worksheets []*Worksheet, base int, numFmts *numFmtAllocator) 
 				if rule.Style.Fill != nil && rule.Style.Fill.Type != "" && rule.Style.Fill.Type != "none" {
 					fill := &outFill{PatternFill: &outPatternFill{PatternType: rule.Style.Fill.Type}}
 					if rule.Style.Fill.Color != "" {
-						fill.PatternFill.FgColor = &outColor{RGB: rule.Style.Fill.Color}
+						fill.PatternFill.FgColor = newOutColor(rule.Style.Fill.Color)
 					}
 					dxf.Fill = fill
 				}
@@ -587,6 +682,7 @@ type outTable struct {
 	DisplayName    string          `xml:"displayName,attr"`
 	Ref            string          `xml:"ref,attr"`
 	HeaderRowCount int             `xml:"headerRowCount,attr,omitempty"`
+	TotalsRowCount int             `xml:"totalsRowCount,attr,omitempty"`
 	AutoFilter     *outAutoFilter  `xml:"autoFilter"`
 	TableColumns   outTableColumns `xml:"tableColumns"`
 	TableStyleInfo outTableStyle   `xml:"tableStyleInfo"`
@@ -614,20 +710,22 @@ type outTableStyle struct {
 	ShowColumnStripes int    `xml:"showColumnStripes,attr"`
 }
 
-// generateTableXML produces the content of xl/tables/tableN.xml.
-func generateTableXML(t *Table, tableID int) (string, error) {
+// generateTableXML produces the content of xl/tables/tableN.xml. Excel
+// requires tableColumn names to match the header-row cell text, so for
+// tables with a header row the names are derived from the sheet's cells
+// when they are non-empty and unique; t.Columns and the generic
+// "Column%d" names are fallbacks.
+func generateTableXML(t *Table, tableID int, ws *Worksheet) (string, error) {
 	hdrCount := 0
 	if t.HasHeaderRow {
 		hdrCount = 1
 	}
 
 	colCount := rangeColumnCount(t.Range)
+	names := tableColumnNames(t, ws, colCount)
 	columns := make([]outTableColumn, colCount)
 	for i := 0; i < colCount; i++ {
-		columns[i] = outTableColumn{
-			ID:   i + 1,
-			Name: fmt.Sprintf("Column%d", i+1),
-		}
+		columns[i] = outTableColumn{ID: i + 1, Name: names[i]}
 	}
 
 	table := outTable{
@@ -636,6 +734,7 @@ func generateTableXML(t *Table, tableID int) (string, error) {
 		DisplayName:    t.Name,
 		Ref:            t.Range,
 		HeaderRowCount: hdrCount,
+		TotalsRowCount: t.TotalsRowCount,
 		AutoFilter:     &outAutoFilter{Ref: t.Range},
 		TableColumns:   outTableColumns{Count: colCount, Columns: columns},
 		TableStyleInfo: outTableStyle{
@@ -648,6 +747,57 @@ func generateTableXML(t *Table, tableID int) (string, error) {
 	}
 
 	return marshalXML(table)
+}
+
+// tableColumnNames resolves the tableColumn names for a table of colCount
+// columns: header cell text first (Excel's own invariant), then t.Columns,
+// then generic "Column%d" placeholders.
+func tableColumnNames(t *Table, ws *Worksheet, colCount int) []string {
+	if colCount <= 0 {
+		colCount = 1
+	}
+	if t.HasHeaderRow && ws != nil {
+		if c1, r1, _, _, err := parseA1Range(t.Range); err == nil {
+			names := make([]string, colCount)
+			seen := make(map[string]bool, colCount)
+			usable := true
+			for i := 0; i < colCount; i++ {
+				ref := numToCol(c1-1+i) + strconv.Itoa(r1)
+				name := ""
+				if cell, err := ws.Cells().Get(ref); err == nil {
+					name = strings.TrimSpace(cell.AsString())
+				}
+				if name == "" || seen[name] {
+					usable = false
+					break
+				}
+				seen[name] = true
+				names[i] = name
+			}
+			if usable {
+				return names
+			}
+		}
+	}
+	if len(t.Columns) == colCount {
+		ok := true
+		seen := make(map[string]bool, colCount)
+		for _, n := range t.Columns {
+			if n == "" || seen[n] {
+				ok = false
+				break
+			}
+			seen[n] = true
+		}
+		if ok {
+			return t.Columns
+		}
+	}
+	names := make([]string, colCount)
+	for i := range names {
+		names[i] = fmt.Sprintf("Column%d", i+1)
+	}
+	return names
 }
 
 // rangeColumnCount returns the number of columns spanned by a range like "A1:D10".
@@ -703,14 +853,19 @@ type outDataValidations struct {
 }
 
 type outDataValidation struct {
-	Type             string `xml:"type,attr"`
+	Type             string `xml:"type,attr,omitempty"`
 	Operator         string `xml:"operator,attr,omitempty"`
 	Sqref            string `xml:"sqref,attr"`
 	AllowBlank       int    `xml:"allowBlank,attr,omitempty"`
 	ShowErrorMessage int    `xml:"showErrorMessage,attr,omitempty"`
+	ShowInputMessage int    `xml:"showInputMessage,attr,omitempty"`
+	ShowDropDown     int    `xml:"showDropDown,attr,omitempty"`
+	IMEMode          string `xml:"imeMode,attr,omitempty"`
 	ErrorStyle       string `xml:"errorStyle,attr,omitempty"`
 	ErrorTitle       string `xml:"errorTitle,attr,omitempty"`
 	ErrorMessage     string `xml:"error,attr,omitempty"`
+	PromptTitle      string `xml:"promptTitle,attr,omitempty"`
+	Prompt           string `xml:"prompt,attr,omitempty"`
 	Formula1         string `xml:"formula1,omitempty"`
 	Formula2         string `xml:"formula2,omitempty"`
 }
@@ -721,23 +876,26 @@ func buildDataValidations(dvs []*DataValidation) *outDataValidations {
 	}
 	items := make([]outDataValidation, len(dvs))
 	for i, dv := range dvs {
-		ab := 0
-		if dv.AllowBlank {
-			ab = 1
-		}
-		se := 0
-		if dv.ShowErrorMessage {
-			se = 1
+		boolAttr := func(b bool) int {
+			if b {
+				return 1
+			}
+			return 0
 		}
 		items[i] = outDataValidation{
 			Type:             dv.Type,
 			Operator:         dv.Operator,
 			Sqref:            dv.Ref,
-			AllowBlank:       ab,
-			ShowErrorMessage: se,
+			AllowBlank:       boolAttr(dv.AllowBlank),
+			ShowErrorMessage: boolAttr(dv.ShowErrorMessage),
+			ShowInputMessage: boolAttr(dv.ShowInputMessage),
+			ShowDropDown:     boolAttr(dv.ShowDropDown),
+			IMEMode:          dv.IMEMode,
 			ErrorStyle:       dv.ErrorStyle,
 			ErrorTitle:       dv.ErrorTitle,
 			ErrorMessage:     dv.ErrorMessage,
+			PromptTitle:      dv.PromptTitle,
+			Prompt:           dv.Prompt,
 			Formula1:         dv.Formula1,
 			Formula2:         dv.Formula2,
 		}
@@ -999,7 +1157,19 @@ func generateDrawingRelsXML(mediaTargets, chartTargets []string) string {
 // rIds are assigned sequentially — tables first, then the drawing, then
 // pivot tables, then external hyperlinks — matching buildTableParts,
 // drawingRID, and buildHyperlinks in the sheet XML.
-func generateUnifiedSheetRelsXML(tablePaths []string, drawingPath string, pivotPaths []string, hyperlinks []*Hyperlink) string {
+// sheetRelExtra is a preserved relationship toward a part that is not
+// regenerated (comments, vmlDrawing, printerSettings, …). Regenerated
+// sheets re-emit these relationships with freshly assigned rIds.
+type sheetRelExtra struct {
+	typ    string
+	target string // resolved package path
+}
+
+// generateUnifiedSheetRelsXML builds a regenerated sheet's .rels part. The
+// second return value carries the freshly assigned rIds for extras, in
+// input order, so cached raw elements referencing the old ids (e.g.
+// legacyDrawing) can be patched.
+func generateUnifiedSheetRelsXML(tablePaths []string, drawingPath string, pivotPaths []string, hyperlinks []*Hyperlink, extras []sheetRelExtra) (string, []string) {
 	hasExternalLink := false
 	for _, h := range hyperlinks {
 		if h.Target != "" {
@@ -1007,8 +1177,8 @@ func generateUnifiedSheetRelsXML(tablePaths []string, drawingPath string, pivotP
 			break
 		}
 	}
-	if len(tablePaths) == 0 && drawingPath == "" && len(pivotPaths) == 0 && !hasExternalLink {
-		return ""
+	if len(tablePaths) == 0 && drawingPath == "" && len(pivotPaths) == 0 && !hasExternalLink && len(extras) == 0 {
+		return "", nil
 	}
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
@@ -1038,9 +1208,16 @@ func generateUnifiedSheetRelsXML(tablePaths []string, drawingPath string, pivotP
 			rid, xmlEscapeAttr(h.Target))
 		rid++
 	}
+	extraRIDs := make([]string, len(extras))
+	for i, e := range extras {
+		extraRIDs[i] = fmt.Sprintf("rId%d", rid)
+		fmt.Fprintf(&b, `  <Relationship Id="rId%d" Type="%s" Target="%s"/>`+"\n",
+			rid, xmlEscapeAttr(e.typ), sheetRelTarget(e.target))
+		rid++
+	}
 
 	b.WriteString(`</Relationships>` + "\n")
-	return b.String()
+	return b.String(), extraRIDs
 }
 
 // xmlEscapeAttr escapes user-provided text (e.g. a hyperlink URL containing
@@ -1089,10 +1266,9 @@ type outCFRule struct {
 	// DxfID is a pointer so that a rule without any DXF backing omits the
 	// attribute entirely instead of emitting a dangling dxfId="0".
 	DxfID *int `xml:"dxfId,attr,omitempty"`
-	// CT_CfRule children: formula*, then at most one of colorScale,
-	// dataBar, iconSet.
-	Formula    string         `xml:"formula,omitempty"`
-	Formula2   string         `xml:"formula2,omitempty"`
+	// CT_CfRule children: up to three <formula> elements (a "between" rule
+	// writes two), then at most one of colorScale, dataBar, iconSet.
+	Formulas   []string       `xml:"formula,omitempty"`
 	ColorScale *outColorScale `xml:"colorScale,omitempty"`
 	DataBar    *outDataBar    `xml:"dataBar,omitempty"`
 	IconSet    *outIconSet    `xml:"iconSet,omitempty"`
@@ -1127,7 +1303,36 @@ type outCfvo struct {
 }
 
 type outCFColor struct {
-	RGB string `xml:"rgb,attr"`
+	RGB     string  `xml:"rgb,attr,omitempty"`
+	Theme   *int    `xml:"theme,attr"`
+	Tint    float64 `xml:"tint,attr,omitempty"`
+	Indexed *int    `xml:"indexed,attr"`
+}
+
+// newOutCFColor mirrors newOutColor for conditional-formatting colors,
+// which use the same "theme:N[:tint]" / "indexed:N" encodings.
+func newOutCFColor(color string) outCFColor {
+	oc := outCFColor{}
+	if rest, ok := strings.CutPrefix(color, "theme:"); ok {
+		themeStr, tintStr, _ := strings.Cut(rest, ":")
+		if theme, err := strconv.Atoi(themeStr); err == nil {
+			oc.Theme = &theme
+			if tintStr != "" {
+				if tint, err := strconv.ParseFloat(tintStr, 64); err == nil {
+					oc.Tint = tint
+				}
+			}
+			return oc
+		}
+	}
+	if rest, ok := strings.CutPrefix(color, "indexed:"); ok {
+		if indexed, err := strconv.Atoi(rest); err == nil {
+			oc.Indexed = &indexed
+			return oc
+		}
+	}
+	oc.RGB = color
+	return oc
 }
 
 // cfDxfID returns the dxfId attribute value for a rule, or nil when no
@@ -1147,10 +1352,25 @@ func buildConditionalFormattings(cfs []*ConditionalFormatting) []outConditionalF
 	if len(cfs) == 0 {
 		return nil
 	}
+	// Safety net for rules appended directly instead of through
+	// AddConditionalFormatting: ST_CfPriority requires priorities >= 1 and
+	// Excel rejects duplicates, so normalize before emitting.
+	usedPriorities := make(map[int]bool)
+	nextPriority := 1
 	out := make([]outConditionalFormatting, len(cfs))
 	for i, cf := range cfs {
 		rules := make([]outCFRule, len(cf.Rules))
 		for j, rule := range cf.Rules {
+			priority := rule.Priority
+			if priority < 1 || usedPriorities[priority] {
+				for usedPriorities[nextPriority] {
+					nextPriority++
+				}
+				priority = nextPriority
+			}
+			usedPriorities[priority] = true
+			rule.Priority = priority
+
 			stopIfTrue := 0
 			if rule.StopIfTrue {
 				stopIfTrue = 1
@@ -1158,12 +1378,16 @@ func buildConditionalFormattings(cfs []*ConditionalFormatting) []outConditionalF
 			ocr := outCFRule{
 				Type:       rule.Type,
 				Operator:   rule.Operator,
-				Priority:   rule.Priority,
-				Formula:    rule.Formula,
-				Formula2:   rule.Formula2,
+				Priority:   priority,
 				Text:       rule.Text,
 				StopIfTrue: stopIfTrue,
 				DxfID:      cfDxfID(rule),
+			}
+			if rule.Formula != "" {
+				ocr.Formulas = append(ocr.Formulas, rule.Formula)
+			}
+			if rule.Formula2 != "" {
+				ocr.Formulas = append(ocr.Formulas, rule.Formula2)
 			}
 			switch rule.Type {
 			case CondTypeTop10:
@@ -1207,7 +1431,7 @@ func outColorScaleFrom(cs *ColorScale) *outColorScale {
 		out.Cfvo = append(out.Cfvo, outCfvo{Type: t.Type, Val: t.Val})
 	}
 	for _, c := range cs.Colors {
-		out.Colors = append(out.Colors, outCFColor{RGB: c})
+		out.Colors = append(out.Colors, newOutCFColor(c))
 	}
 	return out
 }
@@ -1221,7 +1445,7 @@ func outDataBarFrom(db *DataBar) *outDataBar {
 			{Type: db.Min.Type, Val: db.Min.Val},
 			{Type: db.Max.Type, Val: db.Max.Val},
 		},
-		Color: outCFColor{RGB: db.Color},
+		Color: newOutCFColor(db.Color),
 	}
 	if db.HideValue {
 		out.ShowValue = 0
@@ -1260,8 +1484,10 @@ const (
 	chartValAxisID = "222222222"
 )
 
-// generateChartXML produces the content of xl/charts/chartN.xml.
-func generateChartXML(chart *Chart, sheetName string) string {
+// generateChartXML produces the content of xl/charts/chartN.xml. An
+// unsupported chart type is an error: writing a plot area without a chart
+// group violates CT_PlotArea and makes Excel repair the file.
+func generateChartXML(chart *Chart, sheetName string) (string, error) {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
 	b.WriteString(`<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` + "\n")
@@ -1277,10 +1503,21 @@ func generateChartXML(chart *Chart, sheetName string) string {
 
 	switch chart.Type {
 	case ChartTypeBar:
+		barDir := chart.BarDir
+		if barDir == "" {
+			barDir = "col"
+		}
+		grouping := chart.Grouping
+		if grouping == "" {
+			grouping = "clustered"
+		}
 		b.WriteString(`      <c:barChart>` + "\n")
-		b.WriteString(`        <c:barDir val="col"/>` + "\n")
-		b.WriteString(`        <c:grouping val="clustered"/>` + "\n")
+		fmt.Fprintf(&b, "        <c:barDir val=\"%s\"/>\n", xmlEscape(barDir))
+		fmt.Fprintf(&b, "        <c:grouping val=\"%s\"/>\n", xmlEscape(grouping))
 		writeChartSeries(&b, chart, sheetName, false, len(chart.Series))
+		if chart.GapWidth > 0 {
+			fmt.Fprintf(&b, "        <c:gapWidth val=\"%d\"/>\n", chart.GapWidth)
+		}
 		writeChartAxisIDs(&b)
 		b.WriteString(`      </c:barChart>` + "\n")
 		writeChartAxis(&b, "catAx", chartCatAxisID, chartValAxisID, "b", chart.XAxis)
@@ -1312,8 +1549,10 @@ func generateChartXML(chart *Chart, sheetName string) string {
 		writeChartAxis(&b, "valAx", chartValAxisID, chartCatAxisID, "l", chart.YAxis)
 	case ChartTypePie:
 		b.WriteString(`      <c:pieChart>` + "\n")
-		writeChartSeries(&b, chart, sheetName, false, 1)
+		writeChartSeries(&b, chart, sheetName, false, len(chart.Series))
 		b.WriteString(`      </c:pieChart>` + "\n")
+	default:
+		return "", fmt.Errorf("cells_foss: unsupported chart type %q", chart.Type)
 	}
 
 	b.WriteString(`    </c:plotArea>` + "\n")
@@ -1324,7 +1563,7 @@ func generateChartXML(chart *Chart, sheetName string) string {
 
 	b.WriteString(`  </c:chart>` + "\n")
 	b.WriteString(`</c:chartSpace>` + "\n")
-	return b.String()
+	return b.String(), nil
 }
 
 // chartTitleXML renders the rich-text title block shared by chart and axis
@@ -1511,10 +1750,25 @@ type outPivotTableStyleInfo struct {
 }
 
 // generatePivotTableXML produces the content of xl/pivotTables/pivotTableN.xml.
+// pivotSourceSheet resolves the worksheet holding a pivot's source data:
+// SourceSheet by name when set, otherwise the pivot's own sheet.
+func pivotSourceSheet(pt *PivotTable, ws *Worksheet) *Worksheet {
+	if pt.SourceSheet != "" {
+		if wb := ws.parentWorkbook(); wb != nil {
+			for _, s := range wb.Worksheets {
+				if s.Name == pt.SourceSheet {
+					return s
+				}
+			}
+		}
+	}
+	return ws
+}
+
 func generatePivotTableXML(pt *PivotTable, ws *Worksheet, cacheID int) (string, error) {
 	// Field names come from the source range's header row; row/col/data
 	// fields reference them by source column index.
-	headers := pivotSourceHeaders(ws, pt.SourceRef)
+	headers := pivotSourceHeaders(pivotSourceSheet(pt, ws), pt.SourceRef)
 	colCount := len(headers)
 	fieldIdx := make(map[string]int, colCount)
 	for i, h := range headers {
@@ -1655,12 +1909,14 @@ func pivotSourceHeaders(ws *Worksheet, sourceRef string) []string {
 // r:id="rId1" attribute points at the cache records part through the
 // definition's rels.
 func generatePivotCacheDefinitionXML(pt *PivotTable, ws *Worksheet) string {
-	headers := pivotSourceHeaders(ws, pt.SourceRef)
+	src := pivotSourceSheet(pt, ws)
+	headers := pivotSourceHeaders(src, pt.SourceRef)
+	sheetName := src.Name
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
 	b.WriteString(`<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` + "\n")
 	b.WriteString(`  <cacheSource type="worksheet">` + "\n")
-	b.WriteString(fmt.Sprintf(`    <worksheetSource ref="%s" sheet="%s"/>`+"\n", xmlEscape(pt.SourceRef), xmlEscape(ws.Name)))
+	b.WriteString(fmt.Sprintf(`    <worksheetSource ref="%s" sheet="%s"/>`+"\n", xmlEscape(pt.SourceRef), xmlEscape(sheetName)))
 	b.WriteString(`  </cacheSource>` + "\n")
 	b.WriteString(fmt.Sprintf(`  <cacheFields count="%d">`+"\n", len(headers)))
 	for _, h := range headers {

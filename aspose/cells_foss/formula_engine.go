@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -22,7 +24,7 @@ import (
 //   - CONCAT(ref, …)
 //   - IF(condition, true_val, false_val)
 //   - COUNTIF(range, criteria)
-//   - VLOOKUP(value, range, col_index, [match])
+//   - VLOOKUP(value, range, col_index, [range_lookup])
 //   - ROUND(number, decimals)
 //   - ABS(number)
 //   - POWER(base, exponent)
@@ -44,7 +46,8 @@ import (
 //
 // Formulas that are not a single function call are evaluated as arithmetic
 // expressions, e.g. "1+1", "A1*2", "SUM(A1:A3)+10", "(A1+A2)/2", "-B3".
-// Supported operators: + - * / ^ (power) and & (string concatenation).
+// Supported operators: + - * / ^ (power), & (string concatenation), and the
+// comparisons = <> < <= > >= which yield a bool, e.g. "A1>5", "1<>2".
 //
 // References may be qualified with a sheet name ("Sheet2!A1",
 // "'My Sheet'!B2:C10"); the sheet is looked up in the workbook the passed
@@ -53,15 +56,119 @@ import (
 //
 // Evaluation follows Excel's error-value semantics: dividing by zero yields
 // the ErrorValue #DIV/0! (not a Go error), SQRT of a negative number
-// yields #NUM!, arithmetic on text yields #VALUE!, and error values
-// propagate through arithmetic and aggregation.
+// yields #NUM!, arithmetic on text yields #VALUE!, non-finite results
+// (overflow, NaN) yield #NUM!, and error values propagate through
+// arithmetic and aggregation.
+//
+// Excel's documented complexity limits are enforced: a formula longer than
+// 8192 characters or nesting function calls more than 64 levels deep is
+// rejected with a *FormulaError. Evaluation failures are reported as
+// *FormulaError unless a more specific error type applies
+// (*SheetNotFoundError, *CellNotFoundError, *InvalidRefError).
 func CalculateFormula(formula string, ws *Worksheet) (interface{}, error) {
+	if err := checkFormulaLimits(formula); err != nil {
+		return nil, err
+	}
 	v, err := calculateFormula(formula, ws)
 	var fe ErrorValue
 	if errors.As(err, &fe) {
 		return fe, nil // an Excel error value is a result, not a failure
 	}
+	if err != nil {
+		err = asFormulaError(formula, err)
+	}
 	return v, err
+}
+
+// Excel's documented formula limits: at most 8192 characters and at most 64
+// levels of function nesting. Enforcing both up front bounds the work a
+// pathological formula can trigger.
+const (
+	maxFormulaLength   = 8192
+	maxFunctionNesting = 64
+)
+
+// checkFormulaLimits rejects formulas that exceed Excel's length or
+// function-nesting limits. Both checks are a single pass over the text, so
+// deeply nested input fails fast instead of degrading evaluation.
+func checkFormulaLimits(formula string) error {
+	if n := utf8.RuneCountInString(formula); n > maxFormulaLength {
+		return &FormulaError{Formula: formula, Reason: fmt.Sprintf(
+			"formula length %d exceeds the Excel maximum of %d characters", n, maxFormulaLength)}
+	}
+	if d := functionNestingDepth(formula); d > maxFunctionNesting {
+		return &FormulaError{Formula: formula, Reason: fmt.Sprintf(
+			"function nesting depth %d exceeds the Excel maximum of %d levels", d, maxFunctionNesting)}
+	}
+	return nil
+}
+
+// functionNestingDepth returns the deepest level of nested function calls in
+// a formula. Parentheses that group an expression instead of opening a call
+// do not count, and text inside string literals is ignored.
+func functionNestingDepth(s string) int {
+	depth, maxDepth := 0, 0
+	var callStack []bool // per open paren: whether it opened a function call
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case '(':
+			isCall := false
+			for j := i - 1; j >= 0; j-- {
+				if s[j] == ' ' || s[j] == '\t' {
+					continue
+				}
+				isCall = isASCIILetter(s[j]) || isASCIIDigit(s[j]) || s[j] == '_' || s[j] == '.'
+				break
+			}
+			if isCall {
+				depth++
+				if depth > maxDepth {
+					maxDepth = depth
+				}
+			}
+			callStack = append(callStack, isCall)
+		case ')':
+			if n := len(callStack); n > 0 {
+				if callStack[n-1] {
+					depth--
+				}
+				callStack = callStack[:n-1]
+			}
+		}
+	}
+	return maxDepth
+}
+
+// asFormulaError reports an engine failure as a *FormulaError so callers can
+// match it with errors.As. Errors that already carry a more specific type
+// pass through unchanged.
+func asFormulaError(formula string, err error) error {
+	var fe *FormulaError
+	var snf *SheetNotFoundError
+	var cnf *CellNotFoundError
+	var ire *InvalidRefError
+	if errors.As(err, &fe) || errors.As(err, &snf) || errors.As(err, &cnf) || errors.As(err, &ire) {
+		return err
+	}
+	return &FormulaError{
+		Formula: formula,
+		Reason:  strings.TrimPrefix(err.Error(), "formula: "),
+		wrapped: err,
+	}
 }
 
 func calculateFormula(formula string, ws *Worksheet) (interface{}, error) {
@@ -137,8 +244,16 @@ func calculateFormula(formula string, ws *Worksheet) (interface{}, error) {
 		}
 		v, err := evaluateValue(arg, ws)
 		if err != nil {
-			// For numeric functions, skip values that cannot be resolved.
-			continue
+			var cnf *CellNotFoundError
+			if errors.As(err, &cnf) {
+				continue // an empty cell contributes nothing
+			}
+			// Direct arguments carry their failures into the result, like
+			// in Excel: SUM(Nope!A1,5) must not silently drop the term.
+			return nil, fmt.Errorf("formula: %w", err)
+		}
+		if fe, ok := v.(ErrorValue); ok {
+			return fe, nil // error arguments propagate through aggregation
 		}
 		if f, ok := toFloat64(v); ok {
 			values = append(values, f)
@@ -148,22 +263,22 @@ func calculateFormula(formula string, ws *Worksheet) (interface{}, error) {
 	// Apply the numeric function.
 	switch funcName {
 	case "SUM":
-		return sum(values), nil
+		return numericResult(sum(values)), nil
 	case "AVERAGE":
 		if len(values) == 0 {
 			return nil, fmt.Errorf("formula: AVERAGE of empty range")
 		}
-		return sum(values) / float64(len(values)), nil
+		return numericResult(sum(values) / float64(len(values))), nil
 	case "MAX":
 		if len(values) == 0 {
 			return nil, fmt.Errorf("formula: MAX of empty range")
 		}
-		return max(values), nil
+		return numericResult(max(values)), nil
 	case "MIN":
 		if len(values) == 0 {
 			return nil, fmt.Errorf("formula: MIN of empty range")
 		}
-		return min(values), nil
+		return numericResult(min(values)), nil
 	case "COUNT":
 		return float64(len(values)), nil
 	default:
@@ -175,52 +290,120 @@ func calculateFormula(formula string, ws *Worksheet) (interface{}, error) {
 // Reference resolution
 // ---------------------------------------------------------------------------
 
+// Worksheet grid limits defined by ECMA-376: columns A..XFD (16384) and
+// rows 1..1048576.
+const (
+	maxGridColumn = 16384
+	maxGridRow    = 1048576
+)
+
+// parseRefStrict parses an A1-style reference into a zero-based column
+// index and a 1-based row number, rejecting malformed text and references
+// outside the worksheet grid.
+func parseRefStrict(ref string) (col, row int, err error) {
+	t := strings.ToUpper(strings.TrimSpace(ref))
+	i := 0
+	for i < len(t) && t[i] >= 'A' && t[i] <= 'Z' {
+		i++
+	}
+	if i == 0 || i > 3 || i == len(t) {
+		return 0, 0, &InvalidRefError{Ref: ref}
+	}
+	col = 0
+	for j := 0; j < i; j++ {
+		col = col*26 + int(t[j]-'A') + 1
+	}
+	n, convErr := strconv.Atoi(t[i:])
+	if convErr != nil || n < 1 {
+		return 0, 0, &InvalidRefError{Ref: ref}
+	}
+	if col > maxGridColumn || n > maxGridRow {
+		return 0, 0, &InvalidRefError{Ref: ref}
+	}
+	return col - 1, n, nil
+}
+
+// rangeBounds parses a range like "A1:C10" into normalized, inclusive
+// zero-based column and 1-based row bounds (start ≤ end on both axes).
+func rangeBounds(rng string) (sCol, sRow, eCol, eRow int, err error) {
+	parts := strings.SplitN(rng, ":", 2)
+	if len(parts) != 2 {
+		return 0, 0, 0, 0, fmt.Errorf("invalid range %q", rng)
+	}
+	sCol, sRow, err = parseRefStrict(parts[0])
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	eCol, eRow, err = parseRefStrict(parts[1])
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if sCol > eCol {
+		sCol, eCol = eCol, sCol
+	}
+	if sRow > eRow {
+		sRow, eRow = eRow, sRow
+	}
+	return sCol, sRow, eCol, eRow, nil
+}
+
+// rangeCells returns the cells that exist within the inclusive bounds, in
+// the order a rectangular walk would produce (column-major). It scans the
+// worksheet's sparse cell map instead of the rectangle, so whole-sheet
+// ranges like A1:XFD1048576 cost what the populated cells cost, not what
+// the 17-billion-cell grid would.
+func rangeCells(ws *Worksheet, sCol, sRow, eCol, eRow int) []*Cell {
+	type placed struct {
+		col, row int
+		cell     *Cell
+	}
+	var found []placed
+	for ref, cell := range ws.Cells().All() {
+		c, r, err := parseRefStrict(ref)
+		if err != nil {
+			continue
+		}
+		if c >= sCol && c <= eCol && r >= sRow && r <= eRow {
+			found = append(found, placed{col: c, row: r, cell: cell})
+		}
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].col != found[j].col {
+			return found[i].col < found[j].col
+		}
+		return found[i].row < found[j].row
+	})
+	out := make([]*Cell, len(found))
+	for i, p := range found {
+		out[i] = p.cell
+	}
+	return out
+}
+
 // resolveRange expands a range like "A1:A5" or "A1:C1" into the numeric
-// values of every cell in the rectangular region.
+// values of every populated cell in the rectangular region. Empty and
+// non-numeric cells are skipped; an ErrorValue in the range is returned as
+// an error so callers can propagate it.
 func resolveRange(rng string, ws *Worksheet) ([]float64, error) {
 	target, rest, err := resolveSheetRef(rng, ws)
 	if err != nil {
 		return nil, err
 	}
-	rng, ws = rest, target
-
-	parts := strings.SplitN(rng, ":", 2)
-	if len(parts) != 2 {
-		return nil, fmt.Errorf("invalid range %q", rng)
-	}
-	start := strings.TrimSpace(parts[0])
-	end := strings.TrimSpace(parts[1])
-
-	sc, sr := splitRef(start)
-	ec, er := splitRef(end)
-
-	sCol := colToNum(sc)
-	eCol := colToNum(ec)
-
-	if sCol > eCol {
-		sCol, eCol = eCol, sCol
-	}
-	if sr > er {
-		sr, er = er, sr
+	sCol, sRow, eCol, eRow, err := rangeBounds(rest)
+	if err != nil {
+		return nil, err
 	}
 
 	var values []float64
-	for col := sCol; col <= eCol; col++ {
-		for row := sr; row <= er; row++ {
-			ref := numToCol(col) + strconv.Itoa(row)
-			cell, err := ws.Cells().Get(ref)
-			if err != nil {
-				continue // skip empty cells
-			}
-			if fe, ok := cell.Value.(ErrorValue); ok {
-				return nil, fe // error values propagate through aggregation
-			}
-			v, err := cellToFloat(cell)
-			if err != nil {
-				continue // skip non-numeric cells
-			}
-			values = append(values, v)
+	for _, cell := range rangeCells(target, sCol, sRow, eCol, eRow) {
+		if fe, ok := cell.Value.(ErrorValue); ok {
+			return nil, fe // error values propagate through aggregation
 		}
+		v, err := cellToFloat(cell)
+		if err != nil {
+			continue // skip non-numeric cells
+		}
+		values = append(values, v)
 	}
 	return values, nil
 }
@@ -319,9 +502,18 @@ func sum(vals []float64) float64 {
 	return total
 }
 
+// max returns the largest value. Seeding from the first element keeps ±Inf
+// operands visible instead of clamping them to MaxFloat64, and a NaN
+// operand short-circuits so numericResult can map it to #NUM!.
 func max(vals []float64) float64 {
-	m := -math.MaxFloat64
-	for _, v := range vals {
+	if len(vals) == 0 {
+		return 0
+	}
+	m := vals[0]
+	for _, v := range vals[1:] {
+		if math.IsNaN(v) {
+			return v
+		}
 		if v > m {
 			m = v
 		}
@@ -329,9 +521,16 @@ func max(vals []float64) float64 {
 	return m
 }
 
+// min returns the smallest value; see max for the seeding rationale.
 func min(vals []float64) float64 {
-	m := math.MaxFloat64
-	for _, v := range vals {
+	if len(vals) == 0 {
+		return 0
+	}
+	m := vals[0]
+	for _, v := range vals[1:] {
+		if math.IsNaN(v) {
+			return v
+		}
 		if v < m {
 			m = v
 		}
@@ -592,7 +791,11 @@ func cellToString(v interface{}) string {
 	switch val := v.(type) {
 	case string:
 		return val
-	case float64, float32, int, int64:
+	case float64:
+		return formatFormulaNumber(val)
+	case float32:
+		return formatFormulaNumber(float64(val))
+	case int, int64:
 		return fmt.Sprintf("%v", val)
 	case bool:
 		if val {
@@ -602,6 +805,13 @@ func cellToString(v interface{}) string {
 	default:
 		return fmt.Sprintf("%v", val)
 	}
+}
+
+// formatFormulaNumber renders a float the way Excel converts numbers to
+// text: normalized to 15 significant digits, so 0.1+0.2 becomes "0.3"
+// instead of the shortest-round-trip form "0.30000000000000004".
+func formatFormulaNumber(f float64) string {
+	return strconv.FormatFloat(f, 'g', 15, 64)
 }
 
 // ---------------------------------------------------------------------------
@@ -635,33 +845,11 @@ func ifFunc(args []string, ws *Worksheet) (interface{}, error) {
 	return false, nil
 }
 
-// evaluateCondition evaluates a condition expression like "A1>10" or "TRUE"
+// evaluateCondition evaluates a condition expression like "A1>10" or "TRUE".
+// Comparisons are parsed by the expression parser, so operators inside
+// string literals (C1="x>y") are never mistaken for the comparison itself.
 func evaluateCondition(expr string, ws *Worksheet) (bool, error) {
-	expr = strings.TrimSpace(expr)
-
-	// Check for comparison operators (order matters - check multi-char first)
-	operators := []string{">=", "<=", "<>", "!=", ">", "<", "="}
-	for _, op := range operators {
-		idx := strings.Index(expr, op)
-		if idx > 0 {
-			left := strings.TrimSpace(expr[:idx])
-			right := strings.TrimSpace(expr[idx+len(op):])
-
-			leftVal, err := evaluateValue(left, ws)
-			if err != nil {
-				return false, err
-			}
-			rightVal, err := evaluateValue(right, ws)
-			if err != nil {
-				return false, err
-			}
-
-			return compareValues(leftVal, rightVal, op)
-		}
-	}
-
-	// No operator - treat as boolean value
-	val, err := evaluateValue(expr, ws)
+	val, err := evaluateValue(strings.TrimSpace(expr), ws)
 	if err != nil {
 		return false, err
 	}
@@ -672,8 +860,11 @@ func evaluateCondition(expr string, ws *Worksheet) (bool, error) {
 	case float64:
 		return v != 0, nil
 	case string:
-		return strings.ToUpper(v) == "TRUE", nil
+		return strings.EqualFold(v, "TRUE"), nil
 	default:
+		if fe, ok := val.(ErrorValue); ok {
+			return false, fe // error operands surface as Excel error values
+		}
 		return false, fmt.Errorf("cannot convert %v to boolean", val)
 	}
 }
@@ -709,13 +900,20 @@ func evaluateValue(expr string, ws *Worksheet) (interface{}, error) {
 		return expr, nil // return as string if no worksheet
 	}
 
-	// Operators or parens mean an arithmetic expression or function call.
+	// Operators or parens mean a comparison, an arithmetic expression, or
+	// a function call.
 	if containsExpressionSyntax(expr) {
 		p := &exprParser{src: expr, ws: ws}
-		if v, err := p.parseExpression(); err == nil {
+		v, err := p.parseComparison()
+		if err == nil {
 			p.skipSpaces()
 			if p.pos >= len(p.src) {
 				return v, nil
+			}
+		} else {
+			var cnf *CellNotFoundError
+			if !errors.As(err, &cnf) {
+				return nil, err // a genuine parse failure, not a missing cell
 			}
 		}
 		// Not a valid expression; fall through to report a missing cell.
@@ -732,7 +930,7 @@ func evaluateValue(expr string, ws *Worksheet) (interface{}, error) {
 
 	cell, err := ws.Cells().Get(expr)
 	if err != nil {
-		return nil, fmt.Errorf("cell %s not found", expr)
+		return nil, &CellNotFoundError{Ref: expr}
 	}
 	return cell.Value, nil
 }
@@ -781,7 +979,7 @@ func containsExpressionSyntax(s string) bool {
 		switch c {
 		case '"':
 			inQuote = true
-		case '+', '-', '*', '/', '^', '&', '(':
+		case '+', '-', '*', '/', '^', '&', '(', '<', '>', '=':
 			return true
 		}
 	}
@@ -792,11 +990,12 @@ func containsExpressionSyntax(s string) bool {
 // Arithmetic expression parser (recursive descent)
 //
 // Grammar:
+//   comparison = expression (('='|'<>'|'<='|'>='|'<'|'>') expression)?
 //   expression = term (('+'|'-'|'&') term)*
 //   term       = power (('*'|'/') power)*
 //   power      = unary ('^' power)?          // right-associative
 //   unary      = ('-'|'+') unary | primary
-//   primary    = '(' expression ')' | STRING | NUMBER | TRUE | FALSE
+//   primary    = '(' comparison ')' | STRING | NUMBER | TRUE | FALSE
 //              | FUNCNAME '(' args ')' | CELLREF
 // ---------------------------------------------------------------------------
 
@@ -810,6 +1009,50 @@ func (p *exprParser) skipSpaces() {
 	for p.pos < len(p.src) && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t') {
 		p.pos++
 	}
+}
+
+// parseComparison parses an optional top-level comparison, e.g. "A1>5" or
+// "1<>2", yielding a bool result consistent with IF conditions.
+func (p *exprParser) parseComparison() (interface{}, error) {
+	left, err := p.parseExpression()
+	if err != nil {
+		return nil, err
+	}
+	p.skipSpaces()
+	op := p.comparisonOp()
+	if op == "" {
+		return left, nil
+	}
+	p.pos += len(op)
+	right, err := p.parseExpression()
+	if err != nil {
+		return nil, err
+	}
+	if fe, ok := left.(ErrorValue); ok {
+		return fe, nil
+	}
+	if fe, ok := right.(ErrorValue); ok {
+		return fe, nil
+	}
+	return compareValues(left, right, op)
+}
+
+// comparisonOp reports the comparison operator at the current position
+// without consuming it, preferring the two-character forms.
+func (p *exprParser) comparisonOp() string {
+	if p.pos+1 < len(p.src) {
+		switch two := p.src[p.pos : p.pos+2]; two {
+		case "<>", "<=", ">=", "==", "!=":
+			return two
+		}
+	}
+	if p.pos < len(p.src) {
+		switch c := p.src[p.pos]; c {
+		case '=', '<', '>':
+			return p.src[p.pos : p.pos+1]
+		}
+	}
+	return ""
 }
 
 func (p *exprParser) parseExpression() (interface{}, error) {
@@ -847,9 +1090,9 @@ func (p *exprParser) parseExpression() (interface{}, error) {
 			return ErrValue, nil // Excel: arithmetic on text is #VALUE!
 		}
 		if op == '+' {
-			left = lf + rf
+			left = numericResult(lf + rf)
 		} else {
-			left = lf - rf
+			left = numericResult(lf - rf)
 		}
 	}
 }
@@ -885,13 +1128,13 @@ func (p *exprParser) parseTerm() (interface{}, error) {
 			return ErrValue, nil
 		}
 		if op == '*' {
-			left = lf * rf
+			left = numericResult(lf * rf)
 		} else {
 			if rf == 0 {
 				left = ErrDiv0 // Excel: division by zero is the #DIV/0! value
 				continue
 			}
-			left = lf / rf
+			left = numericResult(lf / rf)
 		}
 	}
 }
@@ -952,7 +1195,7 @@ func (p *exprParser) parseUnary() (interface{}, error) {
 			if !ok {
 				return ErrValue, nil
 			}
-			return -f, nil
+			return numericResult(-f), nil
 		}
 		if p.src[p.pos] == '+' {
 			p.pos++
@@ -971,7 +1214,7 @@ func (p *exprParser) parsePrimary() (interface{}, error) {
 	switch {
 	case ch == '(':
 		p.pos++
-		v, err := p.parseExpression()
+		v, err := p.parseComparison()
 		if err != nil {
 			return nil, err
 		}
@@ -1113,7 +1356,7 @@ func (p *exprParser) parseIdentifier() (interface{}, error) {
 
 	cell, err := p.ws.Cells().Get(name)
 	if err != nil {
-		return nil, fmt.Errorf("cell %s not found", name)
+		return nil, &CellNotFoundError{Ref: name}
 	}
 	return cell.Value, nil
 }
@@ -1141,7 +1384,7 @@ func (p *exprParser) parseSheetQualifiedRef(sheet string) (interface{}, error) {
 	}
 	cell, err := target.Cells().Get(ref)
 	if err != nil {
-		return nil, fmt.Errorf("cell %s!%s not found", sheet, ref)
+		return nil, &CellNotFoundError{Ref: sheet + "!" + ref}
 	}
 	return cell.Value, nil
 }
@@ -1180,49 +1423,109 @@ func (p *exprParser) matchCallEnd(open int) (int, bool) {
 func isASCIIDigit(c byte) bool  { return c >= '0' && c <= '9' }
 func isASCIILetter(c byte) bool { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
 
-// compareValues compares two values using the given operator
-func compareValues(left, right interface{}, op string) (bool, error) {
-	// Try numeric comparison first
-	leftNum, leftIsNum := toFloat64(left)
-	rightNum, rightIsNum := toFloat64(right)
+// Excel's ordering across types: numbers sort below text, text below
+// logical values, and logical values below error values.
+const (
+	rankNumber = iota
+	rankText
+	rankLogical
+	rankError
+)
 
-	if leftIsNum && rightIsNum {
-		switch op {
-		case ">":
-			return leftNum > rightNum, nil
-		case "<":
-			return leftNum < rightNum, nil
-		case ">=":
-			return leftNum >= rightNum, nil
-		case "<=":
-			return leftNum <= rightNum, nil
-		case "=", "==":
-			return leftNum == rightNum, nil
-		case "<>", "!=":
-			return leftNum != rightNum, nil
-		}
+// compareValues compares two values using the given operator, following
+// Excel semantics: values of different types are ordered number < text <
+// logical < error (so 100 < "99" is true), and text of the same rank
+// compares case-insensitively.
+func compareValues(left, right interface{}, op string) (bool, error) {
+	switch op {
+	case "=", "==", "<>", "!=", ">", "<", ">=", "<=":
+	default:
+		return false, fmt.Errorf("unknown operator: %s", op)
 	}
 
-	// String comparison
-	leftStr := fmt.Sprintf("%v", left)
-	rightStr := fmt.Sprintf("%v", right)
-
+	cmp := compareExcelValues(left, right)
 	switch op {
 	case "=", "==":
-		return leftStr == rightStr, nil
+		return cmp == 0, nil
 	case "<>", "!=":
-		return leftStr != rightStr, nil
+		return cmp != 0, nil
 	case ">":
-		return leftStr > rightStr, nil
+		return cmp > 0, nil
 	case "<":
-		return leftStr < rightStr, nil
+		return cmp < 0, nil
 	case ">=":
-		return leftStr >= rightStr, nil
+		return cmp >= 0, nil
 	case "<=":
-		return leftStr <= rightStr, nil
+		return cmp <= 0, nil
 	}
-
 	return false, fmt.Errorf("unknown operator: %s", op)
+}
+
+// compareExcelValues orders two values the way Excel does, returning a
+// negative number, zero, or a positive number as left sorts before, with,
+// or after right. nil (an empty cell) compares as the number 0.
+func compareExcelValues(left, right interface{}) int {
+	l := classifyForCompare(left)
+	r := classifyForCompare(right)
+	if l.rank != r.rank {
+		return l.rank - r.rank
+	}
+	switch l.rank {
+	case rankNumber:
+		switch {
+		case l.num < r.num:
+			return -1
+		case l.num > r.num:
+			return 1
+		}
+		return 0
+	case rankText:
+		return strings.Compare(strings.ToUpper(l.text), strings.ToUpper(r.text))
+	case rankLogical:
+		switch {
+		case l.logical == r.logical:
+			return 0
+		case !l.logical:
+			return -1
+		}
+		return 1
+	default: // rankError
+		return strings.Compare(l.text, r.text)
+	}
+}
+
+// compareClass is a value reduced to the type class Excel compares it as.
+type compareClass struct {
+	rank    int
+	num     float64
+	text    string
+	logical bool
+}
+
+func classifyForCompare(v interface{}) compareClass {
+	switch val := v.(type) {
+	case nil:
+		return compareClass{rank: rankNumber}
+	case ErrorValue:
+		return compareClass{rank: rankError, text: string(val)}
+	case bool:
+		return compareClass{rank: rankLogical, logical: val}
+	case string:
+		return compareClass{rank: rankText, text: val}
+	case float64:
+		return compareClass{rank: rankNumber, num: val}
+	case float32:
+		return compareClass{rank: rankNumber, num: float64(val)}
+	case int:
+		return compareClass{rank: rankNumber, num: float64(val)}
+	case int64:
+		return compareClass{rank: rankNumber, num: float64(val)}
+	default:
+		if f, ok := toFloat64(v); ok {
+			return compareClass{rank: rankNumber, num: f}
+		}
+		return compareClass{rank: rankText, text: fmt.Sprintf("%v", v)}
+	}
 }
 
 func toFloat64(v interface{}) (float64, bool) {
@@ -1262,8 +1565,11 @@ func countIfFunc(args []string, ws *Worksheet) (interface{}, error) {
 	rangeRef := strings.TrimSpace(args[0])
 	criteria := strings.TrimSpace(args[1])
 
-	// Strip quotes from criteria if present
-	if len(criteria) >= 2 && criteria[0] == '"' && criteria[len(criteria)-1] == '"' {
+	// A fully quoted criteria is a text literal ("" is an escaped quote).
+	if len(criteria) >= 2 && criteria[0] == '"' && isSingleQuotedLiteral(criteria) {
+		criteria = unquoteFormulaString(criteria)
+	} else if len(criteria) >= 2 && criteria[0] == '"' && criteria[len(criteria)-1] == '"' {
+		// A quoted comparison like ">5" keeps its operator outside the quotes.
 		criteria = criteria[1 : len(criteria)-1]
 	}
 
@@ -1275,7 +1581,7 @@ func countIfFunc(args []string, ws *Worksheet) (interface{}, error) {
 
 	count := 0
 	for _, cell := range cells {
-		if matchesCriteria(cell.Value, criteria) {
+		if matchesCriteria(cell.Value, criteria, ws) {
 			count++
 		}
 	}
@@ -1283,52 +1589,156 @@ func countIfFunc(args []string, ws *Worksheet) (interface{}, error) {
 	return float64(count), nil
 }
 
-// matchesCriteria checks if a value matches the given criteria
-func matchesCriteria(value interface{}, criteria string) bool {
-	// Check if criteria is a comparison expression
-	operators := []string{">=", "<=", "<>", "!=", "=", ">", "<"}
-	for _, op := range operators {
-		if strings.HasPrefix(criteria, op) {
-			criteriaVal := strings.TrimSpace(criteria[len(op):])
-			criteriaParsed, err := evaluateValue(criteriaVal, nil)
-			if err != nil {
-				return false
+// matchesCriteria reports whether a value satisfies a COUNTIF criterion.
+// The criterion may be a literal, a cell reference, a comparison such as
+// ">5", or text carrying the * and ? wildcards with ~ as the escape
+// character. Text compares case-insensitively, like Excel.
+func matchesCriteria(value interface{}, criteria string, ws *Worksheet) bool {
+	if op, rest, ok := splitCriteriaOperator(criteria); ok {
+		criterion := resolveCriterionValue(rest, ws)
+		if _, critIsText := criterion.(string); !critIsText {
+			if cf, critIsNum := toFloat64(criterion); critIsNum {
+				// A numeric criterion only compares against numeric-coercible
+				// values; plain text never satisfies it, like in Excel.
+				vf, valueIsNum := toFloat64(value)
+				if !valueIsNum {
+					return false
+				}
+				value, criterion = vf, cf
 			}
-			result, err := compareValues(value, criteriaParsed, op)
-			if err != nil {
-				return false
-			}
-			return result
+		}
+		result, err := compareValues(value, criterion, op)
+		if err != nil {
+			return false
+		}
+		return result
+	}
+
+	criterion := resolveCriterionValue(criteria, ws)
+	if text, ok := criterion.(string); ok {
+		if _, isErr := value.(ErrorValue); isErr {
+			return false
+		}
+		return matchWildcard(text, cellToString(value))
+	}
+	// A numeric criterion also matches numeric-looking text, matching
+	// COUNTIF's coercion in Excel.
+	if cf, ok := toFloat64(criterion); ok {
+		if vf, ok := toFloat64(value); ok {
+			return vf == cf
 		}
 	}
-
-	// Exact match
-	criteriaParsed, err := evaluateValue(criteria, nil)
-	if err != nil {
-		return false
-	}
-
-	result, err := compareValues(value, criteriaParsed, "=")
+	result, err := compareValues(value, criterion, "=")
 	if err != nil {
 		return false
 	}
 	return result
 }
 
+// splitCriteriaOperator strips a leading comparison operator from a COUNTIF
+// criterion, e.g. ">5" becomes (">", "5").
+func splitCriteriaOperator(criteria string) (op, rest string, ok bool) {
+	for _, candidate := range []string{">=", "<=", "<>", "!=", "=", ">", "<"} {
+		if strings.HasPrefix(criteria, candidate) {
+			return candidate, strings.TrimSpace(criteria[len(candidate):]), true
+		}
+	}
+	return "", criteria, false
+}
+
+// resolveCriterionValue evaluates a criterion operand: a literal, a cell
+// reference, or an expression. Text that resolves to nothing (the common
+// case for wildcard patterns) is returned unchanged.
+func resolveCriterionValue(criteria string, ws *Worksheet) interface{} {
+	criteria = strings.TrimSpace(criteria)
+	if v, err := evaluateValue(criteria, ws); err == nil {
+		return v
+	}
+	return criteria
+}
+
+// matchWildcard matches a COUNTIF text pattern case-insensitively: '*'
+// matches any sequence, '?' matches a single character, and '~' escapes the
+// character that follows it.
+func matchWildcard(pattern, s string) bool {
+	tokens := compileWildcard(strings.ToUpper(pattern))
+	text := []rune(strings.ToUpper(s))
+
+	ti, pi := 0, 0
+	starTok, starText := -1, 0
+	for ti < len(text) {
+		if pi < len(tokens) {
+			switch tok := tokens[pi]; {
+			case tok.any:
+				starTok, starText = pi, ti
+				pi++
+				continue
+			case tok.anyOne || tok.r == text[ti]:
+				pi++
+				ti++
+				continue
+			}
+		}
+		if starTok < 0 {
+			return false
+		}
+		starText++
+		ti = starText
+		pi = starTok + 1
+	}
+	for pi < len(tokens) && tokens[pi].any {
+		pi++
+	}
+	return pi == len(tokens)
+}
+
+// wildcardToken is one compiled unit of a COUNTIF pattern.
+type wildcardToken struct {
+	any    bool // '*' — matches any sequence
+	anyOne bool // '?' — matches exactly one character
+	r      rune // literal to match when any and anyOne are false
+}
+
+// compileWildcard turns a pattern into tokens, honoring ~ escapes and
+// collapsing consecutive '*' wildcards.
+func compileWildcard(pattern string) []wildcardToken {
+	runes := []rune(pattern)
+	var tokens []wildcardToken
+	for i := 0; i < len(runes); i++ {
+		switch runes[i] {
+		case '~':
+			if i+1 < len(runes) {
+				i++
+			}
+			tokens = append(tokens, wildcardToken{r: runes[i]})
+		case '*':
+			if n := len(tokens); n == 0 || !tokens[n-1].any {
+				tokens = append(tokens, wildcardToken{any: true})
+			}
+		case '?':
+			tokens = append(tokens, wildcardToken{anyOne: true})
+		default:
+			tokens = append(tokens, wildcardToken{r: runes[i]})
+		}
+	}
+	return tokens
+}
+
 // ---------------------------------------------------------------------------
 // VLOOKUP function
 // ---------------------------------------------------------------------------
 
+// vlookupFunc implements VLOOKUP(lookup_value, table, col_index,
+// [range_lookup]). The table may be sheet-qualified. range_lookup defaults
+// to TRUE (approximate match: the largest first-column value that is ≤ the
+// lookup value, assuming ascending order); FALSE requests an exact match.
+// Text compares case-insensitively and a miss yields the #N/A value.
 func vlookupFunc(args []string, ws *Worksheet) (interface{}, error) {
 	if len(args) < 3 || len(args) > 4 {
 		return nil, fmt.Errorf("formula: VLOOKUP requires 3 or 4 arguments")
 	}
 
-	lookupValue := strings.TrimSpace(args[0])
-	rangeRef := strings.TrimSpace(args[1])
 	colIndexStr := strings.TrimSpace(args[2])
-
-	// Parse column index
 	colIndex, err := strconv.Atoi(colIndexStr)
 	if err != nil {
 		return nil, fmt.Errorf("formula: invalid column index: %s", colIndexStr)
@@ -1337,108 +1747,104 @@ func vlookupFunc(args []string, ws *Worksheet) (interface{}, error) {
 		return nil, fmt.Errorf("formula: column index must be >= 1")
 	}
 
-	// Get lookup value
-	lookupVal, err := evaluateValue(lookupValue, ws)
+	lookupVal, err := evaluateValue(strings.TrimSpace(args[0]), ws)
 	if err != nil {
 		return nil, fmt.Errorf("formula: %w", err)
 	}
-
-	// Parse range
-	parts := strings.SplitN(rangeRef, ":", 2)
-	if len(parts) != 2 {
-		return nil, fmt.Errorf("formula: invalid range: %s", rangeRef)
+	if fe, ok := lookupVal.(ErrorValue); ok {
+		return fe, nil
 	}
 
-	startRef := strings.TrimSpace(parts[0])
-	endRef := strings.TrimSpace(parts[1])
-
-	startCol, startRow := splitRef(startRef)
-	endCol, endRow := splitRef(endRef)
-
-	startColNum := colToNum(startCol)
-	endColNum := colToNum(endCol)
-
-	if startColNum > endColNum {
-		startColNum, endColNum = endColNum, startColNum
+	target, rest, err := resolveSheetRef(strings.TrimSpace(args[1]), ws)
+	if err != nil {
+		return nil, fmt.Errorf("formula: %w", err)
 	}
-	if startRow > endRow {
-		startRow, endRow = endRow, startRow
+	sCol, sRow, eCol, eRow, err := rangeBounds(rest)
+	if err != nil {
+		return nil, fmt.Errorf("formula: %w", err)
 	}
-
-	// Check if colIndex is within range
-	if colIndex > (endColNum - startColNum + 1) {
+	if colIndex > eCol-sCol+1 {
 		return nil, fmt.Errorf("formula: column index %d out of range", colIndex)
 	}
 
-	targetColNum := startColNum + colIndex - 1
-
-	// Search in first column
-	for row := startRow; row <= endRow; row++ {
-		cellRef := numToCol(startColNum) + strconv.Itoa(row)
-		cell, err := ws.Cells().Get(cellRef)
+	rangeLookup := true
+	if len(args) == 4 {
+		rv, err := evaluateValue(strings.TrimSpace(args[3]), ws)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("formula: %w", err)
 		}
-
-		match, err := compareValues(cell.Value, lookupVal, "=")
-		if err != nil {
-			continue
+		if fe, ok := rv.(ErrorValue); ok {
+			return fe, nil
 		}
-
-		if match {
-			// Found match - return value from target column
-			targetRef := numToCol(targetColNum) + strconv.Itoa(row)
-			targetCell, err := ws.Cells().Get(targetRef)
-			if err != nil {
-				return nil, fmt.Errorf("formula: target cell %s not found", targetRef)
-			}
-			return targetCell.Value, nil
+		if b, ok := rv.(bool); ok {
+			rangeLookup = b
+		} else if f, ok := toFloat64(rv); ok {
+			rangeLookup = f != 0
+		} else {
+			rangeLookup = !strings.EqualFold(fmt.Sprint(rv), "FALSE")
 		}
 	}
 
-	return nil, fmt.Errorf("formula: value not found")
+	// Scan the first column of the table in row order.
+	matchRow := 0
+	found := false
+	for _, cell := range rangeCells(target, sCol, sRow, sCol, eRow) {
+		_, row, err := parseRefStrict(cell.Ref)
+		if err != nil {
+			continue
+		}
+		if rangeLookup {
+			le, err := compareValues(cell.Value, lookupVal, "<=")
+			if err != nil {
+				continue
+			}
+			if !le {
+				break // sorted data: nothing further can match
+			}
+			matchRow, found = row, true // keep the largest value ≤ lookup
+			continue
+		}
+		eq, err := compareValues(cell.Value, lookupVal, "=")
+		if err != nil {
+			continue
+		}
+		if eq {
+			matchRow, found = row, true
+			break
+		}
+	}
+	if !found {
+		return ErrNA, nil // Excel reports a miss as the #N/A value
+	}
+
+	targetRef := numToCol(sCol+colIndex-1) + strconv.Itoa(matchRow)
+	targetCell, err := target.Cells().Get(targetRef)
+	if err != nil {
+		// An empty cell in the result column reads as 0, like in Excel.
+		var cnf *CellNotFoundError
+		if errors.As(err, &cnf) {
+			return float64(0), nil
+		}
+		return nil, fmt.Errorf("formula: target cell %s not found", targetRef)
+	}
+	if targetCell.Value == nil {
+		return float64(0), nil
+	}
+	return targetCell.Value, nil
 }
 
-// resolveRangeRaw returns the raw Cell objects in a range (not just numeric values)
+// resolveRangeRaw returns the raw Cell objects in a range (not just numeric
+// values), in column-major order. Missing cells are skipped.
 func resolveRangeRaw(rng string, ws *Worksheet) ([]*Cell, error) {
 	target, rest, err := resolveSheetRef(rng, ws)
 	if err != nil {
 		return nil, err
 	}
-	rng, ws = rest, target
-
-	parts := strings.SplitN(rng, ":", 2)
-	if len(parts) != 2 {
-		return nil, fmt.Errorf("invalid range %q", rng)
+	sCol, sRow, eCol, eRow, err := rangeBounds(rest)
+	if err != nil {
+		return nil, err
 	}
-	start := strings.TrimSpace(parts[0])
-	end := strings.TrimSpace(parts[1])
-
-	sc, sr := splitRef(start)
-	ec, er := splitRef(end)
-
-	sCol := colToNum(sc)
-	eCol := colToNum(ec)
-
-	if sCol > eCol {
-		sCol, eCol = eCol, sCol
-	}
-	if sr > er {
-		sr, er = er, sr
-	}
-
-	var cells []*Cell
-	for col := sCol; col <= eCol; col++ {
-		for row := sr; row <= er; row++ {
-			ref := numToCol(col) + strconv.Itoa(row)
-			cell, err := ws.Cells().Get(ref)
-			if err != nil {
-				continue // skip missing cells
-			}
-			cells = append(cells, cell)
-		}
-	}
-	return cells, nil
+	return rangeCells(target, sCol, sRow, eCol, eRow), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1454,10 +1860,16 @@ func roundFunc(args []string, ws *Worksheet) (interface{}, error) {
 	if err != nil {
 		return nil, fmt.Errorf("formula: %w", err)
 	}
+	if fe, ok := numVal.(ErrorValue); ok {
+		return fe, nil
+	}
 
 	decVal, err := evaluateValue(strings.TrimSpace(args[1]), ws)
 	if err != nil {
 		return nil, fmt.Errorf("formula: %w", err)
+	}
+	if fe, ok := decVal.(ErrorValue); ok {
+		return fe, nil
 	}
 
 	num, ok := toFloat64(numVal)
@@ -1470,8 +1882,71 @@ func roundFunc(args []string, ws *Worksheet) (interface{}, error) {
 		return nil, fmt.Errorf("formula: second argument must be numeric")
 	}
 
-	multiplier := math.Pow(10, dec)
-	return math.Round(num*multiplier) / multiplier, nil
+	return roundExcel(num, int(dec)), nil
+}
+
+// roundExcel rounds num to dec decimal places (negative dec rounds left of
+// the decimal point) the way Excel does: the value is first normalized to
+// 15 significant digits, then rounded half away from zero on its exact
+// decimal representation — no binary multiply/divide, so ROUND(1.005, 2)
+// is 1.01 rather than 1.
+func roundExcel(num float64, dec int) interface{} {
+	if math.IsNaN(num) || math.IsInf(num, 0) {
+		return ErrNum
+	}
+	// Beyond float64 precision the decimal places carry no weight.
+	if dec > 308 {
+		return num
+	}
+	if dec < -308 {
+		return float64(0)
+	}
+
+	r, ok := new(big.Rat).SetString(strconv.FormatFloat(num, 'g', 15, 64))
+	if !ok {
+		return ErrNum
+	}
+	scale := new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(absInt(dec))), nil))
+	if dec < 0 {
+		r.Quo(r, scale)
+	} else {
+		r.Mul(r, scale)
+	}
+
+	rounded := new(big.Rat).SetInt(roundHalfAwayFromZero(r))
+	if dec < 0 {
+		rounded.Mul(rounded, scale)
+	} else {
+		rounded.Quo(rounded, scale)
+	}
+	f, _ := rounded.Float64()
+	return numericResult(f)
+}
+
+// roundHalfAwayFromZero rounds a rational to the nearest integer, resolving
+// exact halves away from zero.
+func roundHalfAwayFromZero(r *big.Rat) *big.Int {
+	num := new(big.Int).Set(r.Num()) // Num/Denom share storage with r
+	den := r.Denom()                 // den > 0
+	neg := num.Sign() < 0
+	if neg {
+		num.Neg(num)
+	}
+	// floor(num/den + 1/2) == (2*num + den) / (2*den) for positive num
+	q := new(big.Int).Lsh(num, 1)
+	q.Add(q, den)
+	q.Quo(q, new(big.Int).Lsh(den, 1))
+	if neg {
+		q.Neg(q)
+	}
+	return q
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 // ---------------------------------------------------------------------------

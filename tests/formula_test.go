@@ -218,9 +218,23 @@ func TestCalculateFormula_VLOOKUP(t *testing.T) {
 		t.Errorf("VLOOKUP Cherry = %v, want 2.0", r)
 	}
 
-	// VLOOKUP not found
-	_, err = cells_foss.CalculateFormula("VLOOKUP(\"Durian\", A1:B3, 2)", ws)
-	if err == nil {
-		t.Error("VLOOKUP not found should error")
+	// VLOOKUP defaults to range_lookup=TRUE (approximate match on data
+	// sorted ascending), so a value past the last row matches that row,
+	// exactly like Excel.
+	r, err = cells_foss.CalculateFormula("VLOOKUP(\"Durian\", A1:B3, 2)", ws)
+	if err != nil {
+		t.Fatalf("VLOOKUP approximate past-last: %v", err)
+	}
+	if r != float64(2.0) {
+		t.Errorf("VLOOKUP approximate past-last = %v, want 2.0 (Cherry row)", r)
+	}
+
+	// An exact-match lookup that misses yields the #N/A value, not an error.
+	r, err = cells_foss.CalculateFormula("VLOOKUP(\"Durian\", A1:B3, 2, FALSE)", ws)
+	if err != nil {
+		t.Fatalf("VLOOKUP exact not found: %v", err)
+	}
+	if r != cells_foss.ErrorValue(cells_foss.ErrNA) {
+		t.Errorf("VLOOKUP exact not found = %v, want #N/A", r)
 	}
 }

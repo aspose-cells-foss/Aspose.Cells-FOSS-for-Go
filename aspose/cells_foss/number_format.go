@@ -3,6 +3,7 @@ package cells_foss
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 )
@@ -31,42 +32,108 @@ const (
 )
 
 // builtinNumFmtCodes maps the standard Excel numFmtIds to their format
-// codes (ECMA-376 part 1, 18.8.30). Only the commonly used ids are
-// listed; ids outside this table are resolved through the file's own
-// <numFmts> entries when loading.
+// codes, the complete built-in id list from ECMA-376 part 1, 18.8.30
+// (ids 23-26 are not defined by the spec). Ids outside this table are
+// resolved through the file's own <numFmts> entries when loading; the
+// file's entries also override built-ins of the same id.
 var builtinNumFmtCodes = map[int]string{
 	0:  "General",
 	1:  "0",
 	2:  "0.00",
 	3:  "#,##0",
 	4:  "#,##0.00",
+	5:  "$#,##0_);($#,##0)",
+	6:  "$#,##0_);[Red]($#,##0)",
+	7:  "$#,##0.00_);($#,##0.00)",
+	8:  "$#,##0.00_);[Red]($#,##0.00)",
 	9:  "0%",
 	10: "0.00%",
+	11: "0.00E+00",
+	12: "# ?/?",
+	13: "# ??/??",
 	14: "mm-dd-yy",
+	15: "d-mmm-yy",
+	16: "d-mmm",
+	17: "mmm-yy",
+	18: "h:mm AM/PM",
+	19: "h:mm:ss AM/PM",
 	20: "h:mm",
 	21: "h:mm:ss",
 	22: "m/d/yy h:mm",
+	27: "[$-404]e/m/d",
+	28: `[$-404]e"年"m"月"d"日"`,
+	29: `[$-404]e"年"m"月"d"日"`,
+	30: "m/d/yy",
+	31: `[$-404]yyyy"年"m"月"d"日"`,
+	32: `h"時"mm"分"`,
+	33: `h"時"mm"分"ss"秒"`,
+	34: `[$-404]yyyy"年"m"月"`,
+	35: `[$-404]m"月"d"日"`,
+	36: "[$-404]e/m/d",
+	37: "#,##0 ;(#,##0)",
+	38: "#,##0 ;[Red](#,##0)",
+	39: "#,##0.00;(#,##0.00)",
+	40: "#,##0.00;[Red](#,##0.00)",
+	41: `_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)`,
+	42: `_("$"* #,##0_);_("$"* (#,##0);_("$"* "-"_);_(@_)`,
+	43: `_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)`,
+	44: `_("$"* #,##0.00_);_("$"* (#,##0.00);_("$"* "-"??_);_(@_)`,
+	45: "mm:ss",
+	46: "[h]:mm:ss",
+	47: "mmss.0",
+	48: "##0.0E+0",
 	49: "@",
 }
 
 var builtinNumFmtIDs = map[string]int{}
 
 func init() {
-	for id, code := range builtinNumFmtCodes {
-		builtinNumFmtIDs[code] = id
+	// Ascending id order keeps the mapping deterministic for codes the
+	// spec assigns to more than one id (e.g. 28/29): the lowest id wins.
+	for id := 0; id <= 49; id++ {
+		code, ok := builtinNumFmtCodes[id]
+		if !ok {
+			continue
+		}
+		if _, exists := builtinNumFmtIDs[code]; !exists {
+			builtinNumFmtIDs[code] = id
+		}
 	}
 }
 
 // numFmtAllocator assigns ids to custom format codes while a styles part
-// is generated. Ids start at 164; built-in codes reuse the standard ids
-// and are not allocated.
+// is generated. New ids start at 164 (or above any seeded id); built-in
+// codes reuse the standard ids and are not allocated.
 type numFmtAllocator struct {
 	ids   map[string]int
-	codes []string // in first-use order, i.e. ascending id
+	codes []string // ordered by ascending id
+	next  int      // next free custom id
 }
 
 func newNumFmtAllocator() *numFmtAllocator {
-	return &numFmtAllocator{ids: make(map[string]int)}
+	return &numFmtAllocator{ids: make(map[string]int), next: 164}
+}
+
+// seed registers custom format codes loaded from a file so they keep
+// their original ids when the styles part is regenerated — cached cellXfs
+// entries reference those ids and would dangle without the definitions.
+// Codes that collide with built-in ids are seeded too: a file's own
+// <numFmts> declaration always round-trips verbatim.
+func (a *numFmtAllocator) seed(custom map[int]string) {
+	for id, code := range custom {
+		code = strings.TrimSpace(code)
+		if id < 164 || code == "" {
+			continue
+		}
+		if _, exists := a.ids[code]; !exists {
+			a.ids[code] = id
+			a.codes = append(a.codes, code)
+		}
+		if id >= a.next {
+			a.next = id + 1
+		}
+	}
+	sort.Slice(a.codes, func(i, j int) bool { return a.ids[a.codes[i]] < a.ids[a.codes[j]] })
 }
 
 // idFor returns the numFmtId for a format code, registering custom codes
@@ -82,17 +149,20 @@ func (a *numFmtAllocator) idFor(code string) int {
 	if id, ok := a.ids[code]; ok {
 		return id
 	}
-	id := 164 + len(a.codes)
+	id := a.next
+	a.next++
 	a.ids[code] = id
 	a.codes = append(a.codes, code)
+	sort.Slice(a.codes, func(i, j int) bool { return a.ids[a.codes[i]] < a.ids[a.codes[j]] })
 	return id
 }
 
-// entries returns the <numFmt> records for all allocated custom codes.
+// entries returns the <numFmt> records for all allocated custom codes in
+// ascending id order.
 func (a *numFmtAllocator) entries() []outNumFmt {
 	out := make([]outNumFmt, 0, len(a.codes))
-	for i, code := range a.codes {
-		out = append(out, outNumFmt{NumFmtId: 164 + i, FormatCode: code})
+	for _, code := range a.codes {
+		out = append(out, outNumFmt{NumFmtId: a.ids[code], FormatCode: code})
 	}
 	return out
 }
@@ -172,16 +242,25 @@ func TimeToSerial(t time.Time) (float64, error) {
 
 // SerialToTime converts an Excel serial date number (1900 date system) to
 // a time.Time in UTC. The fraction of the serial is the time of day and is
-// resolved to the nearest second. Serials must be >= 61 (1900-03-01) and
-// <= 2958465 (9999-12-31).
+// resolved to the nearest second. Serials must be finite, >= 61
+// (1900-03-01), and must not resolve past 9999-12-31 (serial 2958465).
 func SerialToTime(serial float64) (time.Time, error) {
-	if !(serial >= 61) { // also rejects NaN
+	if math.IsNaN(serial) || math.IsInf(serial, 0) {
+		return time.Time{}, fmt.Errorf("cells_foss: serial %v is not a finite number", serial)
+	}
+	if !(serial >= 61) {
 		return time.Time{}, fmt.Errorf("cells_foss: serial %v is below 61 (1900-03-01); lower serials are ambiguous due to Excel's 1900 leap-year bug", serial)
 	}
-	days := int64(math.Floor(serial))
-	if days > maxExcelSerial {
+	if serial >= float64(maxExcelSerial)+1 {
 		return time.Time{}, fmt.Errorf("cells_foss: serial %v is beyond the maximum Excel date 9999-12-31 (serial %d)", serial, maxExcelSerial)
 	}
+	days := int64(math.Floor(serial))
 	secs := int64(math.Round((serial - float64(days)) * 86400))
-	return excelEpoch.AddDate(0, 0, int(days)).Add(time.Duration(secs) * time.Second), nil
+	t := excelEpoch.AddDate(0, 0, int(days)).Add(time.Duration(secs) * time.Second)
+	// A time fraction rounding up to the next day can push the last valid
+	// serial into year 10000, which Excel cannot represent.
+	if t.Year() > 9999 {
+		return time.Time{}, fmt.Errorf("cells_foss: serial %v is beyond the maximum Excel date 9999-12-31 (serial %d)", serial, maxExcelSerial)
+	}
+	return t, nil
 }

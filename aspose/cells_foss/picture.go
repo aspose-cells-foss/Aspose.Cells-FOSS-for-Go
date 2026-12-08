@@ -15,7 +15,10 @@ type Picture struct {
 	// Data holds the raw image bytes (PNG or JPEG).
 	Data []byte
 
-	// Format is the lower-case image format: "png" or "jpeg".
+	// Format is the lower-case image format. NewPicture/AddPicture accept
+	// "png" or "jpeg"; pictures loaded from files keep their sniffed
+	// format, which may also be "gif", "bmp", "tiff", "emf", or "wmf",
+	// and are re-saved with a matching part extension and content type.
 	Format string
 
 	// Row is the 0-based row index where the top-left corner of the picture

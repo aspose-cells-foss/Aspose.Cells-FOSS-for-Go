@@ -36,8 +36,15 @@ func (e *SheetNotFoundError) Error() string {
 type FormulaError struct {
 	Formula string
 	Reason  string
+
+	// wrapped preserves the underlying evaluation failure so errors.As
+	// can still match more specific error types in the chain.
+	wrapped error
 }
 
 func (e *FormulaError) Error() string {
 	return fmt.Sprintf("formula error in %q: %s", e.Formula, e.Reason)
 }
+
+// Unwrap returns the underlying failure this FormulaError reports, if any.
+func (e *FormulaError) Unwrap() error { return e.wrapped }

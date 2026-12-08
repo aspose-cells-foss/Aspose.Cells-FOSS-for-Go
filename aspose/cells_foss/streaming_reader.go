@@ -160,8 +160,9 @@ func streamSheetRows(r io.Reader, ss []string, callback RowCallback, opts *Strea
 		}
 	}
 
-	// Sequential row counter, used when a <row> has no usable r attribute.
-	seq := 0
+	// Last-seen row number. ECMA-376 makes the r attribute optional; a row
+	// without a usable one implicitly follows its predecessor.
+	lastRow := 0
 
 	for {
 		tok, err := decoder.Token()
@@ -180,9 +181,8 @@ func streamSheetRows(r io.Reader, ss []string, callback RowCallback, opts *Strea
 			continue
 		}
 
-		// Extract the 1-based row index from the r attribute. Rows without a
-		// usable r attribute fall back to their sequential position.
-		seq++
+		// Extract the 1-based row index from the r attribute, falling back
+		// to the implicit position after the previous row.
 		rowIdx := 0
 		for _, attr := range start.Attr {
 			if attr.Name.Local == "r" {
@@ -193,8 +193,9 @@ func streamSheetRows(r io.Reader, ss []string, callback RowCallback, opts *Strea
 			}
 		}
 		if rowIdx == 0 {
-			rowIdx = seq
+			rowIdx = lastRow + 1
 		}
+		lastRow = rowIdx
 
 		// Apply row range filter.
 		if opts != nil {
@@ -212,7 +213,7 @@ func streamSheetRows(r io.Reader, ss []string, callback RowCallback, opts *Strea
 		}
 
 		// Parse cells within this row.
-		cells, err := parseStreamRow(decoder, start, ss, colFilter)
+		cells, err := parseStreamRow(decoder, start, rowIdx, ss, colFilter)
 		if err != nil {
 			return fmt.Errorf("streaming reader: row %d: %w", rowIdx, err)
 		}
@@ -244,9 +245,15 @@ func skipRow(decoder *xml.Decoder) error {
 
 // parseStreamRow decodes the <c> children of a single <row> element using
 // the decoder's current position.  It stops when the matching </row> is seen.
-// colFilter limits which columns are included; empty map means all columns.
-func parseStreamRow(decoder *xml.Decoder, rowStart xml.StartElement, ss []string, colFilter map[string]bool) (map[string]string, error) {
+// rowIdx is the row number the cells belong to, used to build references
+// for cells without an r attribute. colFilter limits which columns are
+// included; empty map means all columns.
+func parseStreamRow(decoder *xml.Decoder, rowStart xml.StartElement, rowIdx int, ss []string, colFilter map[string]bool) (map[string]string, error) {
 	cells := make(map[string]string)
+
+	// Zero-based column of the previous cell in this row; a cell without an
+	// r attribute implicitly occupies the next column.
+	lastCol := -1
 
 	for {
 		tok, err := decoder.Token()
@@ -265,8 +272,16 @@ func parseStreamRow(decoder *xml.Decoder, rowStart xml.StartElement, ss []string
 
 		case xml.StartElement:
 			if t.Name.Local == "c" {
-				ref, val := parseStreamCell(decoder, t, ss, colFilter)
-				if ref != "" {
+				ref, val, err := parseStreamCell(decoder, t, rowIdx, lastCol, ss)
+				if err != nil {
+					return nil, err
+				}
+				if ref == "" {
+					continue
+				}
+				col, _ := splitRef(ref)
+				lastCol = colToNum(col)
+				if len(colFilter) == 0 || colFilter[strings.ToUpper(col)] {
 					cells[ref] = val
 				}
 			}
@@ -277,9 +292,10 @@ func parseStreamRow(decoder *xml.Decoder, rowStart xml.StartElement, ss []string
 }
 
 // parseStreamCell decodes a single <c> element and its children, returning
-// the A1 reference and the resolved string value.
-// colFilter limits which columns are included; empty map means all columns.
-func parseStreamCell(decoder *xml.Decoder, cellStart xml.StartElement, ss []string, colFilter map[string]bool) (ref, value string) {
+// the A1 reference and the resolved string value. When the cell carries no
+// r attribute its position is implicit per ECMA-376: it occupies the column
+// after prevCol (zero-based; -1 for the row's first cell) in row rowIdx.
+func parseStreamCell(decoder *xml.Decoder, cellStart xml.StartElement, rowIdx, prevCol int, ss []string) (ref, value string, err error) {
 	// Decode into a lightweight anonymous struct.
 	var cell struct {
 		Ref string `xml:"r,attr"`
@@ -288,45 +304,37 @@ func parseStreamCell(decoder *xml.Decoder, cellStart xml.StartElement, ss []stri
 		Is  *xmlSI `xml:"is"`
 	}
 	if err := decoder.DecodeElement(&cell, &cellStart); err != nil {
-		return "", ""
+		return "", "", err
 	}
 
-	if cell.Ref == "" {
-		return "", ""
-	}
-
-	// Apply column filter.
-	if len(colFilter) > 0 {
-		col, _ := splitRef(cell.Ref)
-		if !colFilter[strings.ToUpper(col)] {
-			return "", ""
-		}
+	ref = cell.Ref
+	if ref == "" {
+		ref = numToCol(prevCol+1) + strconv.Itoa(rowIdx)
 	}
 
 	// Resolve the value.
 	if cell.T == "s" && cell.V != "" {
-		idx, err := strconv.Atoi(strings.TrimSpace(cell.V))
-		if err == nil && idx >= 0 && idx < len(ss) {
-			return cell.Ref, ss[idx]
+		idx, convErr := strconv.Atoi(strings.TrimSpace(cell.V))
+		if convErr != nil || idx < 0 || idx >= len(ss) {
+			return "", "", fmt.Errorf("shared string index %q out of range [0, %d)", cell.V, len(ss))
 		}
-		return cell.Ref, cell.V
+		return ref, ss[idx], nil
 	}
 
-	if cell.T == "b" {
+	switch cell.T {
+	case "b":
 		if cell.V == "1" {
-			return cell.Ref, "TRUE"
+			return ref, "TRUE", nil
 		}
-		return cell.Ref, "FALSE"
-	}
-
-	if cell.T == "inlineStr" {
+		return ref, "FALSE", nil
+	case "inlineStr":
 		if cell.Is != nil {
-			return cell.Ref, resolveSIText(*cell.Is)
+			return ref, resolveSIText(*cell.Is), nil
 		}
-		return cell.Ref, ""
+		return ref, "", nil
 	}
 
-	return cell.Ref, cell.V
+	return ref, cell.V, nil
 }
 
 // ---------------------------------------------------------------------------

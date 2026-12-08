@@ -137,7 +137,7 @@ type xmlCol struct {
 	Min         int     `xml:"min,attr"`
 	Max         int     `xml:"max,attr"`
 	Width       float64 `xml:"width,attr"`
-	CustomWidth int     `xml:"customWidth,attr"`
+	CustomWidth bool    `xml:"customWidth,attr"`
 }
 
 type xmlAutoFilter struct {
@@ -173,11 +173,16 @@ type xmlDataValidation struct {
 	Type             string `xml:"type,attr"`
 	Operator         string `xml:"operator,attr"`
 	Sqref            string `xml:"sqref,attr"`
-	AllowBlank       int    `xml:"allowBlank,attr,omitempty"`
-	ShowErrorMessage int    `xml:"showErrorMessage,attr,omitempty"`
+	AllowBlank       bool   `xml:"allowBlank,attr,omitempty"`
+	ShowErrorMessage bool   `xml:"showErrorMessage,attr,omitempty"`
+	ShowInputMessage bool   `xml:"showInputMessage,attr,omitempty"`
+	ShowDropDown     bool   `xml:"showDropDown,attr,omitempty"`
+	IMEMode          string `xml:"imeMode,attr,omitempty"`
 	ErrorStyle       string `xml:"errorStyle,attr,omitempty"`
 	ErrorTitle       string `xml:"errorTitle,attr,omitempty"`
 	ErrorMessage     string `xml:"error,attr,omitempty"`
+	PromptTitle      string `xml:"promptTitle,attr,omitempty"`
+	Prompt           string `xml:"prompt,attr,omitempty"`
 	Formula1         string `xml:"formula1"`
 	Formula2         string `xml:"formula2"`
 }
@@ -189,19 +194,31 @@ type xmlSheetData struct {
 type xmlRow struct {
 	R            int       `xml:"r,attr"`
 	Ht           float64   `xml:"ht,attr"`
-	CustomHeight int       `xml:"customHeight,attr"`
+	CustomHeight bool      `xml:"customHeight,attr"`
 	Cells        []xmlCell `xml:"c"`
 }
 
 type xmlCell struct {
-	Ref string `xml:"r,attr"`
-	T   string `xml:"t,attr,omitempty"`
-	S   int    `xml:"s,attr,omitempty"`
-	V   string `xml:"v"`
-	F   string `xml:"f"`
+	Ref string     `xml:"r,attr"`
+	T   string     `xml:"t,attr,omitempty"`
+	S   int        `xml:"s,attr,omitempty"`
+	V   string     `xml:"v"`
+	F   xmlFormula `xml:"f"`
 	// Is carries the inline string payload for cells with t="inlineStr".
 	// The <is> element has the same CT_Rst structure as <si>.
 	Is *xmlSI `xml:"is"`
+}
+
+// xmlFormula decodes a CT_CellFormula. Shared formulas ("t=shared") store
+// their text only on the group's master cell; slave cells reference the
+// group through "si" and carry just the cached result. Array formulas
+// ("t=array") cover the range in "ref". The attributes must survive a
+// load/save round-trip or Excel's shared groups break apart.
+type xmlFormula struct {
+	Text string `xml:",chardata"`
+	T    string `xml:"t,attr"`
+	SI   int    `xml:"si,attr"`
+	Ref  string `xml:"ref,attr"`
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +353,7 @@ func loadWorkbookFromReader(zr *zip.Reader, path string) (*Workbook, error) {
 	origCT := loadContentTypesCache(zr)
 
 	// 2. Parse workbook.xml.
-	sheetDefs, err := parseWorkbookXML(zr)
+	sheetDefs, wbRaw, err := parseWorkbookXMLRaw(zr)
 	if err != nil {
 		return nil, fmt.Errorf("loading workbook: %w", err)
 	}
@@ -368,7 +385,9 @@ func loadWorkbookFromReader(zr *zip.Reader, path string) (*Workbook, error) {
 		}
 		ws.Name = def.Name
 		ws.Index = i
+		ws.sheetID = def.SheetID
 		ws.sourceXML = rawXML
+		ws.partPath = fullPath
 		ws.cachedParts = cacheSheetPartClosure(zr, fullPath)
 		worksheets = append(worksheets, ws)
 
@@ -383,7 +402,15 @@ func loadWorkbookFromReader(zr *zip.Reader, path string) (*Workbook, error) {
 		FilePath:   path,
 		sstRaw:     sstRaw,
 		sstBase:    sharedStrings,
+		sstSI:      extractSIBlocks(sstRaw, len(sharedStrings)),
 		origCT:     origCT,
+		// Unmodeled workbook.xml elements are cached raw and re-emitted
+		// verbatim when workbook.xml is regenerated; dropping them would
+		// destroy named ranges (definedNames), the active-sheet view
+		// (bookViews) and the calc chain id (calcPr).
+		bookViewsXML:    extractRawElement(wbRaw, "bookViews"),
+		definedNamesXML: extractRawElement(wbRaw, "definedNames"),
+		calcPrXML:       extractRawElement(wbRaw, "calcPr"),
 	}
 
 	// 5. Load the VBA project part (macro-enabled workbooks). The bytes are
@@ -399,29 +426,50 @@ func loadWorkbookFromReader(zr *zip.Reader, path string) (*Workbook, error) {
 	}
 	wb.StylesXML = stylesRaw
 
+	// Expose the reconstructed dxf styles on loaded conditional-formatting
+	// rules so the API can inspect them; the saver keeps re-emitting the
+	// original raw <dxf> entries for these rules.
+	for _, ws := range wb.Worksheets {
+		for _, cf := range ws.ConditionalFormattings {
+			for _, rule := range cf.Rules {
+				if rule.hasDxfID && rule.StyleID >= 0 && rule.StyleID < len(wb.dxfStyles) {
+					rule.Style = wb.dxfStyles[rule.StyleID]
+				}
+			}
+		}
+	}
+
 	// 7-10. Load per-sheet feature parts. A missing part is not an error
 	// (the loaders return nil, nil), but a corrupt part fails the load
-	// instead of silently dropping content.
+	// instead of silently dropping content. Feature parts are resolved
+	// through the sheet's actual part path — Excel does not rename sheet
+	// parts after deletions or reordering, so a position-derived
+	// "sheet{N}.xml" name may point at the wrong part.
 	for i := range wb.Worksheets {
-		tables, err := loadTables(zr, i)
+		sheetPath := wb.Worksheets[i].partPath
+		if sheetPath == "" {
+			sheetPath = fmt.Sprintf("xl/worksheets/sheet%d.xml", i+1)
+		}
+
+		tables, err := loadTables(zr, sheetPath)
 		if err != nil {
 			return nil, fmt.Errorf("sheet %d tables: %w", i+1, err)
 		}
 		wb.Worksheets[i].Tables = tables
 
-		pictures, err := loadDrawings(zr, i)
+		pictures, err := loadDrawings(zr, sheetPath)
 		if err != nil {
 			return nil, fmt.Errorf("sheet %d drawings: %w", i+1, err)
 		}
 		wb.Worksheets[i].Pictures = pictures
 
-		charts, err := loadCharts(zr, i)
+		charts, err := loadCharts(zr, sheetPath)
 		if err != nil {
 			return nil, fmt.Errorf("sheet %d charts: %w", i+1, err)
 		}
 		wb.Worksheets[i].Charts = charts
 
-		pivotTables, err := loadPivotTables(zr, i)
+		pivotTables, err := loadPivotTables(zr, sheetPath)
 		if err != nil {
 			return nil, fmt.Errorf("sheet %d pivot tables: %w", i+1, err)
 		}
@@ -454,19 +502,143 @@ func parseWorkbookRels(zr *zip.Reader) (map[string]string, error) {
 }
 
 func parseWorkbookXML(zr *zip.Reader) ([]sheetDef, error) {
+	defs, _, err := parseWorkbookXMLRaw(zr)
+	return defs, err
+}
+
+// parseWorkbookXMLRaw additionally returns the raw bytes of workbook.xml so
+// the loader can cache unmodeled top-level elements (bookViews,
+// definedNames, calcPr) for verbatim re-emission when workbook.xml has to
+// be regenerated.
+func parseWorkbookXMLRaw(zr *zip.Reader) ([]sheetDef, []byte, error) {
 	raw, err := readZipFile(zr, "xl/workbook.xml")
 	if err != nil {
-		return nil, fmt.Errorf("cannot read workbook.xml: %w", err)
+		return nil, nil, fmt.Errorf("cannot read workbook.xml: %w", err)
 	}
 	var wb xmlWorkbook
 	if err := xml.Unmarshal(raw, &wb); err != nil {
-		return nil, fmt.Errorf("cannot parse workbook.xml: %w", err)
+		return nil, nil, fmt.Errorf("cannot parse workbook.xml: %w", err)
 	}
 	defs := make([]sheetDef, 0, len(wb.Sheets.Sheet))
 	for _, s := range wb.Sheets.Sheet {
 		defs = append(defs, sheetDef{Name: s.Name, SheetID: s.SheetID, RID: s.RID})
 	}
-	return defs, nil
+	return defs, raw, nil
+}
+
+// extractRawElement returns the complete raw XML of the first element with
+// the given name, including its tags, or "" when absent. This backs the
+// verbatim preservation of workbook/sheet elements the library does not
+// model (definedNames, calcPr, pageSetup, legacyDrawing, …).
+func extractRawElement(raw []byte, name string) string {
+	if els := extractRawElements(raw, name); len(els) > 0 {
+		return els[0]
+	}
+	return ""
+}
+
+// canonicalLoadedRef normalizes a cell reference read from a file
+// (upper-casing column letters, stripping "$" anchors and padding zeros) so
+// lookups through the Cells API find it. References that cannot be parsed
+// are returned unchanged: malformed input is preserved rather than dropped.
+func canonicalLoadedRef(ref string) string {
+	col, row, ok := parseA1CellRef(strings.TrimSpace(ref))
+	if !ok {
+		return ref
+	}
+	return strings.ToUpper(col) + strconv.Itoa(row)
+}
+
+// extractRawElements returns the raw XML of every element with the given
+// name inside raw, each including its tags. Names that are prefixes of
+// other element names are handled through the boundary check after the
+// name ("<font" does not match "<fonts"). Elements must not nest within
+// themselves.
+func extractRawElements(raw []byte, name string) []string {
+	open := []byte("<" + name)
+	closeTag := []byte("</" + name + ">")
+	var out []string
+	rest := raw
+	for {
+		i := bytes.Index(rest, open)
+		if i < 0 {
+			return out
+		}
+		j := i + len(open)
+		if j >= len(rest) {
+			return out
+		}
+		switch rest[j] {
+		case ' ', '\t', '\r', '\n', '>', '/':
+		default:
+			rest = rest[j:] // a longer element name starting with name
+			continue
+		}
+		gt := bytes.IndexByte(rest[i:], '>')
+		if gt < 0 {
+			return out
+		}
+		if rest[i+gt-1] == '/' {
+			out = append(out, string(rest[i:i+gt+1]))
+			rest = rest[i+gt+1:]
+			continue
+		}
+		k := bytes.Index(rest[i:], closeTag)
+		if k < 0 {
+			return out
+		}
+		end := i + k + len(closeTag)
+		out = append(out, string(rest[i:end]))
+		rest = rest[end:]
+	}
+}
+
+// extractSIBlocks returns the raw XML of each top-level <si> element of a
+// sharedStrings part so a rebuilt table can re-emit loaded entries verbatim
+// (rich-text runs, phonetic hints, xml:space attributes). It returns nil
+// unless exactly want blocks are found, in which case the saver falls back
+// to plain-text reconstruction.
+func extractSIBlocks(raw []byte, want int) []string {
+	if want == 0 || len(raw) == 0 {
+		return nil
+	}
+	blocks := make([]string, 0, want)
+	rest := raw
+	for {
+		i := bytes.Index(rest, []byte("<si"))
+		if i < 0 {
+			break
+		}
+		j := i + 3
+		if j >= len(rest) {
+			return nil
+		}
+		switch rest[j] {
+		case ' ', '\t', '\r', '\n', '>', '/':
+		default:
+			return nil // a different element name starting with "si"
+		}
+		gt := bytes.IndexByte(rest[i:], '>')
+		if gt < 0 {
+			return nil
+		}
+		if rest[i+gt-1] == '/' {
+			blocks = append(blocks, string(rest[i:i+gt+1]))
+			rest = rest[i+gt+1:]
+			continue
+		}
+		k := bytes.Index(rest[i:], []byte("</si>"))
+		if k < 0 {
+			return nil
+		}
+		end := i + k + len("</si>")
+		blocks = append(blocks, string(rest[i:end]))
+		rest = rest[end:]
+	}
+	if len(blocks) != want {
+		return nil
+	}
+	return blocks
 }
 
 func parseWorksheetXML(zr *zip.Reader, fullPath string, ss []string) (*Worksheet, []byte, error) {
@@ -481,22 +653,47 @@ func parseWorksheetXML(zr *zip.Reader, fullPath string, ss []string) (*Worksheet
 
 	cl := &Cells{cells: make(map[string]*Cell)}
 	ws := &Worksheet{cells: cl}
+	// ECMA-376 allows rows and cells to omit their r attribute; position is
+	// then implicit (previous row/cell + 1). Track both so ref-less files
+	// load instead of collapsing onto row 0 / the empty reference.
+	prevRow := 0
 	for _, row := range sheet.SheetData.Rows {
-		if row.CustomHeight == 1 && row.Ht > 0 {
+		rowNum := row.R
+		if rowNum < 1 {
+			rowNum = prevRow + 1
+		}
+		prevRow = rowNum
+		if row.CustomHeight && row.Ht > 0 {
 			if ws.RowHeights == nil {
 				ws.RowHeights = make(map[int]float64)
 			}
-			ws.RowHeights[row.R] = row.Ht
+			ws.RowHeights[rowNum] = row.Ht
 		}
+		// colToNum/numToCol are zero-based; -1 makes the first implicit
+		// cell of a row land on column A.
+		prevCol := -1
 		for _, rc := range row.Cells {
+			ref := rc.Ref
+			if ref == "" {
+				prevCol++
+				ref = numToCol(prevCol) + strconv.Itoa(rowNum)
+			} else {
+				ref = canonicalLoadedRef(ref)
+				if col, _, ok := parseA1CellRef(ref); ok {
+					prevCol = colToNum(col)
+				}
+			}
 			cell := &Cell{
-				Ref:     rc.Ref,
+				Ref:     ref,
 				StyleID: rc.S,
-				Formula: rc.F,
+				Formula: rc.F.Text,
 				cells:   cl,
+				fType:   rc.F.T,
+				fSI:     rc.F.SI,
+				fRef:    rc.F.Ref,
 			}
 			cell.Value = resolveCellValue(rc, ss)
-			ws.cells.cells[rc.Ref] = cell
+			ws.cells.cells[ref] = cell
 		}
 	}
 	loadSheetLayout(ws, &sheet, zr, fullPath)
@@ -508,18 +705,65 @@ func parseWorksheetXML(zr *zip.Reader, fullPath string, ss []string) (*Worksheet
 				Ref:              xdv.Sqref,
 				Formula1:         strings.TrimSpace(xdv.Formula1),
 				Formula2:         strings.TrimSpace(xdv.Formula2),
-				AllowBlank:       xdv.AllowBlank != 0,
-				ShowErrorMessage: xdv.ShowErrorMessage != 0,
+				AllowBlank:       xdv.AllowBlank,
+				ShowErrorMessage: xdv.ShowErrorMessage,
+				ShowInputMessage: xdv.ShowInputMessage,
+				ShowDropDown:     xdv.ShowDropDown,
+				IMEMode:          xdv.IMEMode,
 				ErrorStyle:       xdv.ErrorStyle,
 				ErrorTitle:       xdv.ErrorTitle,
 				ErrorMessage:     xdv.ErrorMessage,
+				PromptTitle:      xdv.PromptTitle,
+				Prompt:           xdv.Prompt,
 			}
 			ws.DataValidations = append(ws.DataValidations, dv)
 		}
 	}
 	// Load conditional formatting.
 	loadConditionalFormattings(ws, raw)
+
+	// Cache raw XML of unmodeled sheet-level elements and the sheet's
+	// relationships toward parts the saver does not regenerate (comments,
+	// vmlDrawing, printerSettings, …). Regenerating a modified sheet
+	// re-emits them so a single cell edit does not delete the sheet's
+	// comments or print setup.
+	ws.sheetProtectionXML = extractRawElement(raw, "sheetProtection")
+	ws.printOptionsXML = extractRawElement(raw, "printOptions")
+	ws.pageMarginsXML = extractRawElement(raw, "pageMargins")
+	ws.pageSetupXML = extractRawElement(raw, "pageSetup")
+	ws.legacyDrawingXML = extractRawElement(raw, "legacyDrawing")
+	ws.legacyDrawingHFXML = extractRawElement(raw, "legacyDrawingHF")
+	if relsRaw, err := readZipFile(zr, relsPathFor(fullPath)); err == nil {
+		var rels xmlRelationships
+		if xml.Unmarshal(relsRaw, &rels) == nil {
+			for _, rel := range rels.Rels {
+				if rel.TargetMode == "External" || !isUnmodeledRelType(rel.Type) {
+					continue
+				}
+				tp := resolvePartPath(fullPath, rel.Target)
+				if tp == "" {
+					continue
+				}
+				ws.unmodeledRels = append(ws.unmodeledRels,
+					unmodeledRel{id: rel.ID, typ: rel.Type, target: tp})
+			}
+		}
+	}
 	return ws, raw, nil
+}
+
+// isUnmodeledRelType reports whether a sheet relationship type points at a
+// part the saver does not regenerate but that must survive regeneration.
+func isUnmodeledRelType(typ string) bool {
+	switch {
+	case strings.HasSuffix(typ, "/comments"),
+		strings.HasSuffix(typ, "/vmlDrawing"),
+		strings.HasSuffix(typ, "/printerSettings"),
+		strings.HasSuffix(typ, "/ctrlProps"),
+		strings.HasSuffix(typ, "/oleObject"):
+		return true
+	}
+	return false
 }
 
 // loadSheetLayout parses the layout elements of a worksheet part — frozen
@@ -777,13 +1021,20 @@ func resolvePartPath(basePart, target string) string {
 func readZipFile(zr *zip.Reader, name string) ([]byte, error) {
 	for _, f := range zr.File {
 		if f.Name == name {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return io.ReadAll(rc)
+			return readZipEntry(f)
 		}
 	}
 	return nil, fmt.Errorf("file %q not found in archive", name)
+}
+
+// readZipEntry reads an already-located zip entry. Callers iterating the
+// archive use this instead of readZipFile to avoid rescanning the entry
+// list for every part (quadratic in the number of package parts).
+func readZipEntry(f *zip.File) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
 }

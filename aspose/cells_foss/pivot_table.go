@@ -13,6 +13,12 @@ type PivotTable struct {
 	// SourceRef is the A1-style range of the source data (e.g., "A1:D100").
 	SourceRef string
 
+	// SourceSheet is the name of the worksheet holding the source data.
+	// Empty means the pivot's own sheet. Loaded files preserve the
+	// worksheetSource@sheet attribute here so cross-sheet sources
+	// round-trip instead of being repointed at the pivot's sheet.
+	SourceSheet string
+
 	// RowFields lists the field names to use as row labels.
 	RowFields []string
 

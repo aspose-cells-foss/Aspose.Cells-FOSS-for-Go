@@ -208,7 +208,8 @@ func TestChart_Area(t *testing.T) {
 }
 
 // TestChart_PieHasNoAxes verifies pie charts carry no axis elements and
-// still keep only their first series.
+// keep every series (Excel supports multi-series pies; truncating to the
+// first series lost data).
 func TestChart_PieHasNoAxes(t *testing.T) {
 	wb := cells_foss.NewWorkbook()
 	chart := &cells_foss.Chart{
@@ -228,13 +229,16 @@ func TestChart_PieHasNoAxes(t *testing.T) {
 			t.Errorf("pie chart must not contain %s\n%s", banned, xmlStr)
 		}
 	}
-	if strings.Count(xmlStr, `<c:ser>`) != 1 {
-		t.Errorf("pie should keep one series:\n%s", xmlStr)
+	if strings.Count(xmlStr, `<c:ser>`) != 2 {
+		t.Errorf("pie should keep both series:\n%s", xmlStr)
 	}
 
 	ch := loadFirstChart(t, path)
 	if ch.Type != cells_foss.ChartTypePie {
 		t.Errorf("Type = %q, want pie", ch.Type)
+	}
+	if len(ch.Series) != 2 {
+		t.Errorf("loaded pie series = %d, want 2", len(ch.Series))
 	}
 	if ch.XAxis != nil || ch.YAxis != nil {
 		t.Errorf("pie axes should be nil: %+v / %+v", ch.XAxis, ch.YAxis)

@@ -229,10 +229,42 @@ func (ws *Worksheet) AddConditionalFormatting(cf *ConditionalFormatting) error {
 			return err
 		}
 	}
+	wb := ws.parentWorkbook()
+	// ST_CfPriority requires unique priorities >= 1 across the workbook;
+	// rules created without one get the next free value.
+	used := make(map[int]bool)
+	maxPriority := 0
+	sheets := []*Worksheet{ws}
+	if wb != nil {
+		sheets = wb.Worksheets
+	}
+	for _, sheet := range sheets {
+		for _, existing := range sheet.ConditionalFormattings {
+			for _, r := range existing.Rules {
+				if r.Priority > 0 {
+					used[r.Priority] = true
+					if r.Priority > maxPriority {
+						maxPriority = r.Priority
+					}
+				}
+			}
+		}
+	}
+	for _, rule := range cf.Rules {
+		if rule.Priority > 0 {
+			continue
+		}
+		maxPriority++
+		for used[maxPriority] {
+			maxPriority++
+		}
+		used[maxPriority] = true
+		rule.Priority = maxPriority
+	}
 	ws.ConditionalFormattings = append(ws.ConditionalFormattings, cf)
 	ws.Modified = true
-	if ws.cells != nil && ws.cells.wb != nil {
-		ws.cells.wb.Modified = true
+	if wb != nil {
+		wb.Modified = true
 	}
 	return nil
 }

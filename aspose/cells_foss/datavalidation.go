@@ -89,6 +89,40 @@ type DataValidation struct {
 	// ErrorStyle controls the severity of the validation alert:
 	// "stop", "warning", or "information".
 	ErrorStyle string
+
+	// ShowInputMessage controls whether an input prompt is shown when a
+	// cell in the range has focus.
+	ShowInputMessage bool
+
+	// PromptTitle is the caption of the input prompt.
+	PromptTitle string
+
+	// Prompt is the body text of the input prompt.
+	Prompt string
+
+	// ShowDropDown mirrors the OOXML showDropDown attribute, whose meaning
+	// is inverted by the spec: true SUPPRESSES the in-cell dropdown arrow
+	// for list validations.
+	ShowDropDown bool
+
+	// IMEMode controls the East-Asian input-method editor mode while a cell
+	// in the range has focus (e.g. "hierarchical"); empty omits the
+	// attribute.
+	IMEMode string
+}
+
+// validDataValidationTypes enumerates the legal ST_DataValidationType
+// values. An empty Type was previously written as type="" — not a legal
+// enumeration value.
+var validDataValidationTypes = map[string]bool{
+	DataValidationTypeNone:       true,
+	DataValidationTypeWhole:      true,
+	DataValidationTypeDecimal:    true,
+	DataValidationTypeList:       true,
+	DataValidationTypeDate:       true,
+	DataValidationTypeTime:       true,
+	DataValidationTypeTextLength: true,
+	DataValidationTypeCustom:     true,
 }
 
 // AddDataValidation appends a data-validation rule to the worksheet.  The
@@ -106,6 +140,9 @@ func (ws *Worksheet) AddDataValidation(ref string, dv *DataValidation) error {
 	}
 	if ref == "" {
 		return fmt.Errorf("cells_foss: DataValidation ref is empty")
+	}
+	if !validDataValidationTypes[dv.Type] {
+		return fmt.Errorf("cells_foss: invalid DataValidation type %q", dv.Type)
 	}
 	if dv.Operator != "" && !validDataValidationOperators[dv.Operator] {
 		return fmt.Errorf("cells_foss: invalid DataValidation operator %q", dv.Operator)

@@ -193,6 +193,16 @@ made from misleading descriptions.
   (not `string`), so direct type assertions like `cell.Value.(string)` may
   panic. Use `Cell.AsFloat64()`, `Cell.AsInt()`, or `Cell.AsString()` for
   type-safe access. `Cell.Value` is deprecated in favor of these methods.
+- **Direct exported-field writes bypass Modified tracking.** Assigning
+  `cell.Value`, `cell.Formula`, or `cell.StyleID` directly does not mark the
+  sheet/workbook dirty, so the change is silently dropped by `Save` when
+  nothing else is modified. Use `Cells().Set`, `Cell.SetFormula`, and
+  `Cell.SetStyle`.
+- **Shared/array formulas are preserved, not expanded.** `<f t="shared">`
+  groups and `t="array"` formulas round-trip with their attributes intact,
+  but slave cells of a shared group load with an empty `GetFormula()` (only
+  the master carries text) and relative references are never translated.
+  `SetFormula` on any cell of a group converts it to a normal formula.
 - **Per-sheet `Modified` tracking.** Each `Worksheet` has a `Modified` bool
   field set to true when its content changes. The saver uses this to decide
   whether to regenerate a sheet's XML or reuse its cached `sourceXML`. The
@@ -202,30 +212,52 @@ made from misleading descriptions.
 - **Pictures support read/write.** Pictures can be loaded from existing .xlsx
   files and saved to new files. The implementation parses drawing XML and
   relationships to reconstruct `Picture` objects with position, size, and
-  image data. Multi-sheet workbooks use correct per-sheet drawing and media
-  part names.
+  image data; twoCellAnchor pictures without an explicit extent recover
+  their size from the anchor markers using default cell metrics. Formats
+  are sniffed from payload magic bytes (png, jpeg, gif, bmp, tiff, emf,
+  wmf) and re-saved with matching extension and content type;
+  `NewPicture`/`AddPicture` still accept only png/jpeg. Multi-sheet
+  workbooks use correct per-sheet drawing and media part names.
 - **Charts support save/load with axes and legend.** Charts can be created, saved
   to .xlsx files, and loaded back. Supported types: bar, line, pie, scatter, area.
   Cartesian charts write spec-required axis ids plus optional axis titles, hidden
-  axes, and legend position/overlay. Advanced chart types (3D, combo, etc.),
-  secondary axes, data labels, and gridline styling are not supported. Chart data
-  is referenced by cell range, not embedded.
+  axes, and legend position/overlay; bar charts round-trip `BarDir`,
+  `Grouping`, and `GapWidth`, and the drawing display name loads into
+  `Chart.Name`. Advanced chart types (3D, combo, etc.), secondary axes, data
+  labels, and gridline styling are not supported; unmodeled chart formatting
+  in a loaded chart is lost when its sheet is modified. Chart data is
+  referenced by cell range, not embedded.
 - **Pivot tables support basic save/load.** Pivot tables can be created, saved to
   .xlsx files, and loaded back with row fields, column fields, and data fields.
-  Advanced features like calculated fields, grouping, and custom aggregations are
-  not supported.
+  Cross-sheet sources round-trip through `PivotTable.SourceSheet` (empty means
+  the pivot's own sheet). Advanced features like calculated fields, grouping,
+  and custom aggregations are not supported.
 - **Conditional formatting supports DXF styles and gradient rules.** Rules can
   include Style objects with font, fill, border, alignment, and number format
   properties; these are saved as Differential Formatting (DXF) elements in
   styles.xml and referenced by the rules. colorScale, dataBar, iconSet, and
   top10 rule types round-trip through save/load (ranges are addressed with the
   spec-compliant `sqref` attribute; files written by older versions using `ref`
-  still load). Excel 2010+ extensions (x14 data bar gradients, negative-value
-  formats) are not supported.
+  still load; "between" rules write two `<formula>` children, and the legacy
+  `<formula2>` element is still read). Priorities are assigned workbook-wide by
+  `AddConditionalFormatting` and normalized at save time. Loaded rules expose a
+  reconstructed `rule.Style` (modeled subset of the `<dxf>`); their original raw
+  dxf entries are always re-emitted verbatim, so editing `Style` on a loaded
+  rule does not change its saved formatting — add a new rule instead. Excel
+  2010+ extensions (x14 data bar gradients, negative-value formats) are not
+  supported.
 - **Layout covers the visual basics.** Merged cells, column widths, row heights,
   freeze panes, autoFilter, and cell hyperlinks round-trip through save/load
-  (`layout.go`, `hyperlink.go`). Hidden rows/columns, outline grouping, print
-  setup, and sheet protection are not supported.
+  (`layout.go`, `hyperlink.go`). Hidden rows/columns and outline grouping are
+  not modeled. sheetProtection, printOptions, pageMargins, pageSetup, comments,
+  and vmlDrawing parts are not modeled either, but they are cached raw on load
+  and re-emitted verbatim (with relationship ids renumbered) when their sheet
+  is regenerated, so edits no longer delete them; they cannot be read or
+  changed through the API.
+- **Renaming sheets does not rewrite references.** `Workbook.RenameWorksheet`
+  validates Excel's naming rules and marks the workbook modified, but formulas,
+  preserved definedNames, and chart series that mention the old sheet name keep
+  their text (Excel rewrites them during a rename; this library does not).
 - **Row operations shift references but never formulas.** `InsertRow` /
   `DeleteRow` (`rowops.go`) move cells, merged ranges, row heights, hyperlinks,
   autoFilter, data-validation / conditional-formatting / table / pivot ranges,
@@ -234,12 +266,18 @@ made from misleading descriptions.
   conditional-format formulas) is not rewritten, comment anchors in preserved
   parts do not move, and inserting is refused when content would be pushed off
   the last row (1048576).
-- **Formula error values propagate with limits.** `CalculateFormula` returns
-  Excel error values (`ErrDiv0` etc.) as results, and they propagate through
-  arithmetic, aggregation ranges, and cell references. Comparisons and text
-  functions treat an error operand as its text form instead of propagating,
-  and external-workbook references (`[Book.xlsx]Sheet!A1`) are not supported —
-  sheet-qualified references resolve within the same workbook only.
+- **Formula engine follows Excel semantics within limits.** `CalculateFormula`
+  returns Excel error values (`ErrDiv0` etc.) as results; they propagate
+  through arithmetic, comparisons, aggregation, and cell references.
+  Non-finite results (±Inf/NaN) become `#NUM!` and the saver writes any
+  non-finite cell as a `#NUM!` error cell. Text comparisons are
+  case-insensitive, numbers compare below text, COUNTIF supports `*`/`?`
+  wildcards and cell-reference criteria, and VLOOKUP implements approximate
+  (default) and exact match with `#N/A` misses. Formulas longer than 8192
+  characters or nested deeper than 64 levels are rejected with a
+  `*FormulaError`. External-workbook references (`[Book.xlsx]Sheet!A1`) are
+  not supported — sheet-qualified references resolve within the same workbook
+  only, and there is no dependency graph or automatic recalculation.
 - **Number formats use the 1900 date system only.** `Style.NumberFormat` accepts
   built-in and custom codes and round-trips through save/load. `TimeToSerial` /
   `SerialToTime` reject serials below 61 (1900-03-01), because Excel's 1900

@@ -31,6 +31,12 @@ type Workbook struct {
 	// (which references strings by index) remains valid after save.
 	sstBase []string
 
+	// sstSI holds the raw XML of each shared-string entry, aligned with
+	// sstBase. Rebuilds re-emit these entries verbatim so rich-text runs
+	// (<r>/<rPr>), phonetic hints, and xml:space attributes survive even
+	// when new strings force the table to be regenerated.
+	sstSI []string
+
 	// sourceZip caches the raw bytes of the loaded package (decrypted when
 	// the file was encrypted). When nothing has been modified since the
 	// load — or since the last save — these bytes are written back verbatim
@@ -52,6 +58,45 @@ type Workbook struct {
 	// dxfBaseCount is the number of <dxf> entries in dxfRaw.
 	dxfBaseCount int
 
+	// dxfStyles holds the reconstructed modeled subset of each cached
+	// <dxf> entry, index-aligned with dxfRaw. Loaded conditional-format
+	// rules expose their entry through rule.Style for inspection.
+	dxfStyles []*Style
+
+	// Per-entry raw XML of the loaded styles.xml tables. Regeneration
+	// re-emits these entries verbatim at their original indices and
+	// appends model-built entries for styles registered after the load,
+	// so formatting details this library does not model (underline,
+	// strikethrough, gradient fills, border styles and colors,
+	// cellStyles, …) survive edits instead of being flattened.
+	fontsRaw        []string
+	fillsRaw        []string
+	bordersRaw      []string
+	cellXfsRaw      []string
+	cellStyleXfsRaw string
+	cellStylesRaw   string
+
+	// stylePartIDs holds the font/fill/border table indices referenced by
+	// each cached cellXfs entry, so a fresh style model-equal to a loaded
+	// one reuses the existing table entry instead of duplicating it.
+	stylePartIDs []stylePartIDs
+
+	// customNumFmts maps the file's own <numFmts> ids to their format
+	// codes; the allocator is seeded with it so cached numFmtId
+	// references stay valid across regeneration.
+	customNumFmts map[int]string
+
+	// stylesBaseCount is the number of leading wb.styles entries backed
+	// by the cached raw cellXfs entries.
+	stylesBaseCount int
+
+	// Raw XML of unmodeled workbook.xml elements (bookViews, definedNames,
+	// calcPr), cached on load and re-emitted verbatim whenever workbook.xml
+	// is regenerated so named ranges and view/calc settings survive edits.
+	bookViewsXML    string
+	definedNamesXML string
+	calcPrXML       string
+
 	// styles is the ordered registry of Style records. Index 0 is always the
 	// default cell style.  registerStyle / getStyle manage deduplication.
 	styles []*Style
@@ -70,6 +115,14 @@ type Workbook struct {
 
 	// vbaProject holds the VBA project data for macro-enabled workbooks.
 	vbaProject *VBAProject
+}
+
+// stylePartIDs records the stylesheet table indices one cellXfs entry
+// references.
+type stylePartIDs struct {
+	font   int
+	fill   int
+	border int
 }
 
 // SetPassword configures an open password for the workbook.  Subsequent

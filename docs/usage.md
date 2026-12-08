@@ -368,8 +368,19 @@ Supported functions: `SUM`, `AVERAGE`, `MAX`, `MIN`, `COUNT`, `IF`, `AND`,
 `OR`, `NOT`, `COUNTIF`, `VLOOKUP`, `ROUND`, `ABS`, `POWER`, `SQRT`, `CONCAT`,
 `LEN`, `LEFT`, `RIGHT`, `MID`, `UPPER`, `LOWER`.
 
-Operators: `+` `-` `*` `/` `^` (power) and `&` (string concatenation), with
-parentheses and unary minus.
+Operators: `+` `-` `*` `/` `^` (power), `&` (string concatenation), and the
+comparisons `=` `<>` `<` `<=` `>` `>=` — at the top level as well as inside
+`IF`/`AND`/`OR`/`NOT`/`COUNTIF` conditions — with parentheses and unary
+minus.
+
+Evaluation follows Excel semantics: text comparisons are case-insensitive,
+numbers always compare less than text, `COUNTIF` criteria support the `*`
+and `?` wildcards (escaped with `~`) and cell references, `VLOOKUP`
+defaults to approximate match (`range_lookup=TRUE` over ascending-sorted
+data) and yields `#N/A` when nothing matches, `ROUND` rounds the decimal
+representation half away from zero, and results overflowing to ±Inf/NaN
+become `#NUM!`. Formulas are capped at Excel's limits of 8192 characters
+and 64 nesting levels.
 
 Supported reference formats:
 - Single cell: `A1`
@@ -492,6 +503,26 @@ ws.RemoveDataValidation("A2:A10")
 | `ErrorStyleWarning` | Yellow warning — allows override |
 | `ErrorStyleInformation` | Blue info — allows override |
 
+### Input Prompts
+
+A validation can also show an input prompt when a cell in its range has
+focus:
+
+```go
+dv := &cells_foss.DataValidation{
+    Type:             cells_foss.DataValidationTypeList,
+    Formula1:         `"Yes,No"`,
+    ShowInputMessage: true,
+    PromptTitle:      "Answer",
+    Prompt:           "Please select Yes or No.",
+}
+ws.AddDataValidation("A2:A10", dv)
+```
+
+`ShowDropDown` mirrors the OOXML attribute whose spec meaning is inverted:
+true *suppresses* the list's in-cell dropdown arrow. `IMEMode` controls the
+East-Asian input-method editor mode for the range.
+
 ---
 
 ## Tables
@@ -517,6 +548,13 @@ fmt.Println(found.Range) // "A1:B2"
 
 When opened in Excel, tables display filter buttons and built-in styling.
 
+`AddTable` returns **nil** (and adds nothing) when the range is malformed,
+lies outside the sheet area, or overlaps an existing table on the sheet.
+Tables also carry `Columns []string` (per-column names — for header tables
+the saver prefers the actual header cell text, as Excel requires) and
+`TotalsRowCount int`; `StyleName` round-trips from loaded files instead of
+being reset to the default.
+
 ---
 
 ## Pictures
@@ -536,7 +574,10 @@ pic.SetAnchor(2, 1) // row 2, column B
 ws.AddPicture(pic)
 ```
 
-Supported formats: **PNG**, **JPEG**.
+`NewPicture`/`AddPicture` accept **PNG** and **JPEG**. Pictures loaded from
+files keep their sniffed format (also GIF, BMP, TIFF, EMF, WMF) and are
+re-saved with a matching part extension and content type. Pictures anchored
+with Excel's two-cell anchors recover their size from the anchor markers.
 
 ---
 
@@ -576,6 +617,15 @@ ch.Legend = &cells_foss.ChartLegend{
 For scatter charts, each series' `Categories` range supplies the numeric X
 values and `Values` the Y values; both axes are value axes.
 
+Bar charts additionally accept direction and grouping, which round-trip
+through save/load:
+
+```go
+ch.BarDir = "bar"        // "col" (default, vertical) or "bar" (horizontal)
+ch.Grouping = "stacked"  // "clustered" (default), "stacked", "percentStacked"
+ch.GapWidth = 200        // gap between categories in percent (0 = Excel default 150)
+```
+
 Advanced chart types (3D, combo, etc.), secondary axes, data labels, and
 gridline styling are not supported.
 
@@ -602,7 +652,10 @@ ws.AddPivotTable(pt)
 
 Aggregations: `PivotAggregationSum`, `PivotAggregationCount`,
 `PivotAggregationAverage`, `PivotAggregationMax`, `PivotAggregationMin`.
-Calculated fields, grouping, and custom aggregations are not supported.
+Set `SourceSheet` to the name of another worksheet when the source data
+lives on a different sheet (empty means the pivot's own sheet); loaded
+files preserve it. Calculated fields, grouping, and custom aggregations are
+not supported.
 
 ---
 
@@ -810,6 +863,7 @@ and other spec-compliant readers. Files written by older library versions
 | `NewWorkbook() *Workbook` | Create an empty workbook |
 | `LoadWorkbook(path) (*Workbook, error)` | Load from an .xlsx file |
 | `AddWorksheet(name) (*Worksheet, error)` | Append a named worksheet (validates Excel naming rules) |
+| `RenameWorksheet(index, name) error` | Rename a worksheet (same rules; marks the workbook modified) |
 | `LoadWithPassword(path, pw) (*Workbook, error)` | Load from an encrypted file |
 | `LoadFrom(r io.Reader) (*Workbook, error)` | Load from a stream |
 | `LoadFromWithPassword(r io.Reader, pw) (*Workbook, error)` | Load a possibly encrypted stream |
@@ -832,6 +886,11 @@ and other spec-compliant readers. Files written by older library versions
 | `Set(ref, value) error` | Set a cell value |
 | `Remove(ref) error` | Remove a cell |
 | `All() map[string]*Cell` | Return all cells |
+
+References are canonicalized (`$b$2`, `b2`, and `B2` all address the same
+cell) and validated: malformed references or references outside
+`A1:XFD1048576` return an `*InvalidRefError` instead of corrupting the
+saved sheet XML.
 
 ### Cell
 

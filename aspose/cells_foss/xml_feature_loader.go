@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
-	"path"
 	"strconv"
 	"strings"
 )
@@ -98,13 +97,14 @@ type xmlXf struct {
 type xmlAlign struct {
 	Horizontal string `xml:"horizontal,attr,omitempty"`
 	Vertical   string `xml:"vertical,attr,omitempty"`
-	WrapText   int    `xml:"wrapText,attr,omitempty"`
+	WrapText   bool   `xml:"wrapText,attr,omitempty"`
 }
 
 type xmlColor struct {
-	RGB     string `xml:"rgb,attr,omitempty"`
-	Theme   int    `xml:"theme,attr,omitempty"`
-	Indexed int    `xml:"indexed,attr,omitempty"`
+	RGB     string  `xml:"rgb,attr,omitempty"`
+	Theme   *int    `xml:"theme,attr"`
+	Tint    float64 `xml:"tint,attr"`
+	Indexed *int    `xml:"indexed,attr"`
 }
 
 type xmlVal struct {
@@ -172,15 +172,27 @@ func hasBorderSide(s *xmlBorderSide) bool {
 }
 
 // resolveColor picks the best colour representation from an xmlColor.
+// Theme and indexed colours are encoded as "theme:N[:tint]" / "indexed:N"
+// strings so they survive a load/save round-trip; writing them back into
+// the rgb attribute would produce schema-invalid XML (ST_UnsignedIntHex).
 func resolveColor(c xmlColor) string {
-	if c.RGB != "" {
-		return c.RGB
+	return colorEncoding(c.RGB, c.Theme, c.Tint, c.Indexed)
+}
+
+// colorEncoding is the shared encoder behind resolveColor and the
+// conditional-formatting colour resolution.
+func colorEncoding(rgb string, theme *int, tint float64, indexed *int) string {
+	if rgb != "" {
+		return rgb
 	}
-	if c.Theme != 0 {
-		return fmt.Sprintf("theme:%d", c.Theme)
+	if theme != nil {
+		if tint != 0 {
+			return fmt.Sprintf("theme:%d:%s", *theme, strconv.FormatFloat(tint, 'g', -1, 64))
+		}
+		return fmt.Sprintf("theme:%d", *theme)
 	}
-	if c.Indexed != 0 {
-		return fmt.Sprintf("indexed:%d", c.Indexed)
+	if indexed != nil {
+		return fmt.Sprintf("indexed:%d", *indexed)
 	}
 	return ""
 }
@@ -243,7 +255,7 @@ func loadStyles(zr *zip.Reader, wb *Workbook) ([]byte, error) {
 			st.Alignment = &Alignment{
 				Horizontal: xf.Alignment.Horizontal,
 				Vertical:   xf.Alignment.Vertical,
-				WrapText:   xf.Alignment.WrapText == 1,
+				WrapText:   xf.Alignment.WrapText,
 			}
 		}
 
@@ -261,7 +273,64 @@ func loadStyles(zr *zip.Reader, wb *Workbook) ([]byte, error) {
 	// rules stay valid.
 	cacheDxfBlock(wb, raw)
 
+	// Cache the per-entry raw XML of the style tables so regeneration
+	// preserves formatting the model does not carry.
+	cacheStylesBlocks(wb, raw)
+
 	return raw, nil
+}
+
+// cacheStylesBlocks captures the per-entry raw XML of a stylesheet's
+// fonts/fills/borders/cellXfs tables plus the whole cellStyleXfs and
+// cellStyles blocks, aligned with wb.styles. Regeneration re-emits these
+// entries verbatim and appends model-built entries for styles registered
+// afterwards, so unmodeled formatting (underline, strikethrough, gradient
+// fills, border styles and colors, indent, rotation, …) survives edits.
+// Any extraction inconsistency clears the cache, falling back to a full
+// model-based rebuild.
+func cacheStylesBlocks(wb *Workbook, stylesXML []byte) {
+	wb.fontsRaw, wb.fillsRaw, wb.bordersRaw, wb.cellXfsRaw = nil, nil, nil, nil
+	wb.cellStyleXfsRaw, wb.cellStylesRaw = "", ""
+	wb.stylesBaseCount = 0
+	wb.stylePartIDs = nil
+	wb.customNumFmts = nil
+
+	var ss xmlStyleSheet
+	if err := xml.Unmarshal(stylesXML, &ss); err != nil {
+		return
+	}
+	fontEntries := extractRawElements([]byte(extractRawElement(stylesXML, "fonts")), "font")
+	fillEntries := extractRawElements([]byte(extractRawElement(stylesXML, "fills")), "fill")
+	borderEntries := extractRawElements([]byte(extractRawElement(stylesXML, "borders")), "border")
+	xfEntries := extractRawElements([]byte(extractRawElement(stylesXML, "cellXfs")), "xf")
+
+	if len(fontEntries) != len(ss.Fonts.Fonts) ||
+		len(fillEntries) != len(ss.Fills.Fills) ||
+		len(borderEntries) != len(ss.Borders.Borders) ||
+		len(xfEntries) != len(ss.CellXfs.Xfs) ||
+		len(xfEntries) != len(wb.styles) {
+		return
+	}
+
+	wb.fontsRaw = fontEntries
+	wb.fillsRaw = fillEntries
+	wb.bordersRaw = borderEntries
+	wb.cellXfsRaw = xfEntries
+	wb.cellStyleXfsRaw = extractRawElement(stylesXML, "cellStyleXfs")
+	wb.cellStylesRaw = extractRawElement(stylesXML, "cellStyles")
+	wb.stylesBaseCount = len(xfEntries)
+
+	wb.stylePartIDs = make([]stylePartIDs, len(ss.CellXfs.Xfs))
+	for i, xf := range ss.CellXfs.Xfs {
+		wb.stylePartIDs[i] = stylePartIDs{font: xf.FontId, fill: xf.FillId, border: xf.BorderId}
+	}
+
+	if len(ss.NumFmts.NumFmts) > 0 {
+		wb.customNumFmts = make(map[int]string, len(ss.NumFmts.NumFmts))
+		for _, nf := range ss.NumFmts.NumFmts {
+			wb.customNumFmts[nf.NumFmtId] = nf.FormatCode
+		}
+	}
 }
 
 // cacheDxfBlock extracts the inner XML of the <dxfs> block from a styles
@@ -270,6 +339,7 @@ func loadStyles(zr *zip.Reader, wb *Workbook) ([]byte, error) {
 func cacheDxfBlock(wb *Workbook, stylesXML []byte) {
 	wb.dxfRaw = ""
 	wb.dxfBaseCount = 0
+	wb.dxfStyles = nil
 
 	start := bytes.Index(stylesXML, []byte("<dxfs"))
 	if start < 0 {
@@ -285,8 +355,74 @@ func cacheDxfBlock(wb *Workbook, stylesXML []byte) {
 		return
 	}
 	block := string(stylesXML[inner : inner+end])
+	entries := extractRawElements([]byte(block), "dxf")
 	wb.dxfRaw = block
-	wb.dxfBaseCount = strings.Count(block, "<dxf")
+	wb.dxfBaseCount = len(entries)
+	wb.dxfStyles = make([]*Style, len(entries))
+	for i, e := range entries {
+		var d xmlDxf
+		if xml.Unmarshal([]byte(e), &d) == nil {
+			wb.dxfStyles[i] = styleFromDxf(&d)
+		}
+	}
+}
+
+// xmlDxf decodes the modeled subset of one <dxf> entry.
+type xmlDxf struct {
+	XMLName   xml.Name   `xml:"dxf"`
+	Font      *xmlFont   `xml:"font"`
+	NumFmt    *xmlNumFmt `xml:"numFmt"`
+	Fill      *xmlFill   `xml:"fill"`
+	Alignment *xmlAlign  `xml:"alignment"`
+	Border    *xmlBorder `xml:"border"`
+}
+
+// styleFromDxf rebuilds a Style from the modeled subset of a dxf entry.
+// Unmodeled details live on in the raw cached block, which the saver
+// re-emits verbatim; the rebuilt Style is what the API exposes for
+// inspection of loaded conditional-formatting rules.
+func styleFromDxf(d *xmlDxf) *Style {
+	st := &Style{}
+	if d.Font != nil {
+		f := &Font{
+			Name:   d.Font.Name.Val,
+			Bold:   d.Font.Bold != nil,
+			Italic: d.Font.Italic != nil,
+		}
+		if sz, err := strconv.ParseFloat(d.Font.Size.Val, 64); err == nil {
+			f.Size = sz
+		}
+		if d.Font.Color != nil {
+			f.Color = resolveColor(*d.Font.Color)
+		}
+		st.Font = f
+	}
+	if d.NumFmt != nil {
+		st.NumberFormat = d.NumFmt.FormatCode
+	}
+	if d.Fill != nil && d.Fill.PatternFill != nil {
+		fl := &Fill{Type: d.Fill.PatternFill.PatternType}
+		if d.Fill.PatternFill.FgColor != nil {
+			fl.Color = resolveColor(*d.Fill.PatternFill.FgColor)
+		}
+		st.Fill = fl
+	}
+	if d.Alignment != nil {
+		st.Alignment = &Alignment{
+			Horizontal: d.Alignment.Horizontal,
+			Vertical:   d.Alignment.Vertical,
+			WrapText:   d.Alignment.WrapText,
+		}
+	}
+	if d.Border != nil {
+		st.Border = &Border{
+			Top:    hasBorderSide(d.Border.Top),
+			Bottom: hasBorderSide(d.Border.Bottom),
+			Left:   hasBorderSide(d.Border.Left),
+			Right:  hasBorderSide(d.Border.Right),
+		}
+	}
+	return st
 }
 
 // ======================================================================
@@ -294,20 +430,52 @@ func cacheDxfBlock(wb *Workbook, stylesXML []byte) {
 // ======================================================================
 
 type xmlTable struct {
-	XMLName        xml.Name `xml:"table"`
-	ID             string   `xml:"id,attr"`
-	Name           string   `xml:"name,attr"`
-	DisplayName    string   `xml:"displayName,attr"`
-	Ref            string   `xml:"ref,attr"`
-	HeaderRowCount int      `xml:"headerRowCount,attr"`
+	XMLName xml.Name `xml:"table"`
+	ID      string   `xml:"id,attr"`
+	Name    string   `xml:"name,attr"`
+	// DisplayName is kept for round-tripping; the model exposes Name.
+	DisplayName string `xml:"displayName,attr"`
+	Ref         string `xml:"ref,attr"`
+	// HeaderRowCount is a pointer because the schema default (attribute
+	// absent) is 1, not 0.
+	HeaderRowCount *int             `xml:"headerRowCount,attr"`
+	TotalsRowCount int              `xml:"totalsRowCount,attr"`
+	Columns        []xmlTableColumn `xml:"tableColumns>tableColumn"`
+	StyleInfo      *xmlTableStyle   `xml:"tableStyleInfo"`
 }
 
-// loadTables reads the table definitions for the given sheet index.  It looks
-// for the sheet's rels file, discovers table relationships, then parses the
-// corresponding table XML files.  A missing rels file means the sheet has no
-// tables; individual unresolvable tables are skipped.
-func loadTables(zr *zip.Reader, sheetIndex int) ([]*Table, error) {
-	relsPath := fmt.Sprintf("xl/worksheets/_rels/sheet%d.xml.rels", sheetIndex+1)
+type xmlTableColumn struct {
+	Name string `xml:"name,attr"`
+}
+
+type xmlTableStyle struct {
+	Name string `xml:"name,attr"`
+}
+
+// relHasType reports whether a relationship carries the given OOXML
+// relationship type (matched by suffix, e.g. "/table"). Selecting parts by
+// Type instead of by target-path substring keeps lookups correct when
+// unrelated parts share a directory — notably vmlDrawing parts, which live
+// under xl/drawings/ alongside DrawingML parts. Relationships without a
+// Type (malformed but tolerated) fall back to the target marker, with ".vml"
+// targets excluded so legacy files keep loading.
+func relHasType(rel xmlRelationship, typeSuffix, targetMarker string) bool {
+	if rel.TargetMode == "External" {
+		return false
+	}
+	if rel.Type != "" {
+		return strings.HasSuffix(rel.Type, typeSuffix)
+	}
+	return strings.Contains(rel.Target, targetMarker) &&
+		!strings.Contains(rel.Target, ".vml")
+}
+
+// loadTables reads the table definitions for the sheet stored at sheetPath.
+// It looks for the sheet's rels file, discovers table relationships, then
+// parses the corresponding table XML files.  A missing rels file means the
+// sheet has no tables; individual unresolvable tables are skipped.
+func loadTables(zr *zip.Reader, sheetPath string) ([]*Table, error) {
+	relsPath := relsPathFor(sheetPath)
 	relsRaw, err := readZipFile(zr, relsPath)
 	if err != nil {
 		return nil, nil
@@ -320,13 +488,16 @@ func loadTables(zr *zip.Reader, sheetIndex int) ([]*Table, error) {
 
 	var tables []*Table
 	for _, rel := range rels.Rels {
-		if !strings.Contains(rel.Target, "tables/") {
+		if !relHasType(rel, "/table", "tables/") {
 			continue
 		}
 
-		// Targets are relative to the rels file's directory, e.g.
+		// Targets are relative to the declaring part, e.g.
 		// "../tables/table1.xml" resolves to "xl/tables/table1.xml".
-		tablePath := path.Clean(path.Join("xl/worksheets", rel.Target))
+		tablePath := resolvePartPath(sheetPath, rel.Target)
+		if tablePath == "" {
+			continue
+		}
 		raw, err := readZipFile(zr, tablePath)
 		if err != nil {
 			continue
@@ -337,12 +508,20 @@ func loadTables(zr *zip.Reader, sheetIndex int) ([]*Table, error) {
 			continue
 		}
 
-		tables = append(tables, &Table{
-			Name:         xt.Name,
-			Range:        xt.Ref,
-			HasHeaderRow: xt.HeaderRowCount > 0,
-			StyleName:    "TableStyleMedium9", // default; style parsing deferred
-		})
+		tbl := &Table{
+			Name:           xt.Name,
+			Range:          xt.Ref,
+			HasHeaderRow:   xt.HeaderRowCount == nil || *xt.HeaderRowCount > 0,
+			TotalsRowCount: xt.TotalsRowCount,
+			StyleName:      "TableStyleMedium9", // default when the file declares none
+		}
+		if xt.StyleInfo != nil && xt.StyleInfo.Name != "" {
+			tbl.StyleName = xt.StyleInfo.Name
+		}
+		for _, xc := range xt.Columns {
+			tbl.Columns = append(tbl.Columns, xc.Name)
+		}
+		tables = append(tables, tbl)
 	}
 	return tables, nil
 }
@@ -365,10 +544,16 @@ type xmlAnchor struct {
 }
 
 // xmlGraphicFrame parses the drawing-level chart reference
-// (CT_GraphicalObjectFrame) including its transform for size restoration.
+// (CT_GraphicalObjectFrame) including its transform for size restoration
+// and its cNvPr display name.
 type xmlGraphicFrame struct {
-	Xfrm    xmlGFXfrm    `xml:"xfrm"`
-	Graphic xmlGraphicEl `xml:"http://schemas.openxmlformats.org/drawingml/2006/main graphic"`
+	NvGraphicFramePr *xmlNvGraphicFramePr `xml:"nvGraphicFramePr"`
+	Xfrm             xmlGFXfrm            `xml:"xfrm"`
+	Graphic          xmlGraphicEl         `xml:"http://schemas.openxmlformats.org/drawingml/2006/main graphic"`
+}
+
+type xmlNvGraphicFramePr struct {
+	CNvPr xmlCNvPr `xml:"cNvPr"`
 }
 
 type xmlGFXfrm struct {
@@ -454,11 +639,11 @@ func (e xmlExtent) height() int64 {
 	return e.Y
 }
 
-// loadDrawings reads the drawing XML and relationships for the given sheet
-// index, then loads the referenced images from xl/media/.
-func loadDrawings(zr *zip.Reader, sheetIndex int) ([]*Picture, error) {
+// loadDrawings reads the drawing XML and relationships for the sheet stored
+// at sheetPath, then loads the referenced images from xl/media/.
+func loadDrawings(zr *zip.Reader, sheetPath string) ([]*Picture, error) {
 	// 1. Find the drawing relationship in sheet rels.
-	relsPath := fmt.Sprintf("xl/worksheets/_rels/sheet%d.xml.rels", sheetIndex+1)
+	relsPath := relsPathFor(sheetPath)
 	relsRaw, err := readZipFile(zr, relsPath)
 	if err != nil {
 		return nil, nil // No rels means no drawings
@@ -469,10 +654,12 @@ func loadDrawings(zr *zip.Reader, sheetIndex int) ([]*Picture, error) {
 		return nil, fmt.Errorf("cannot parse %s: %w", relsPath, err)
 	}
 
-	// Find the drawing relationship.
+	// Find the drawing relationship. Matching by relationship Type keeps
+	// vmlDrawing parts (legacy comments/text boxes, which also live under
+	// xl/drawings/) from being parsed as DrawingML.
 	var drawingRID, drawingTarget string
 	for _, rel := range rels.Rels {
-		if strings.Contains(rel.Target, "drawings/") {
+		if relHasType(rel, "/drawing", "drawings/") {
 			drawingRID = rel.ID
 			drawingTarget = rel.Target
 			break
@@ -483,7 +670,10 @@ func loadDrawings(zr *zip.Reader, sheetIndex int) ([]*Picture, error) {
 	}
 
 	// 2. Parse the drawing XML.
-	drawingPath := path.Clean(path.Join("xl/worksheets", drawingTarget))
+	drawingPath := resolvePartPath(sheetPath, drawingTarget)
+	if drawingPath == "" {
+		return nil, nil
+	}
 	drawingRaw, err := readZipFile(zr, drawingPath)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read %s: %w", drawingPath, err)
@@ -494,23 +684,21 @@ func loadDrawings(zr *zip.Reader, sheetIndex int) ([]*Picture, error) {
 		return nil, fmt.Errorf("cannot parse %s: %w", drawingPath, err)
 	}
 
-	// 3. Parse drawing relationships to map rId to media paths.
-	drawingRelsPath := path.Clean(path.Join(path.Dir(drawingPath), "_rels", path.Base(drawingPath)+".rels"))
-	drawingRelsRaw, err := readZipFile(zr, drawingRelsPath)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read %s: %w", drawingRelsPath, err)
-	}
-
-	var drawingRels xmlRelationships
-	if err := xml.Unmarshal(drawingRelsRaw, &drawingRels); err != nil {
-		return nil, fmt.Errorf("cannot parse %s: %w", drawingRelsPath, err)
-	}
-
+	// 3. Parse drawing relationships to map rId to media paths. A drawing
+	// without a .rels part is legal (shape-only drawings reference no
+	// media); only a corrupt .rels file fails the load.
 	mediaPathByRID := make(map[string]string)
-	for _, rel := range drawingRels.Rels {
-		if strings.Contains(rel.Target, "media/") {
-			mediaPath := path.Clean(path.Join(path.Dir(drawingPath), rel.Target))
-			mediaPathByRID[rel.ID] = mediaPath
+	drawingRelsPath := relsPathFor(drawingPath)
+	if drawingRelsRaw, err := readZipFile(zr, drawingRelsPath); err == nil {
+		var drawingRels xmlRelationships
+		if err := xml.Unmarshal(drawingRelsRaw, &drawingRels); err != nil {
+			return nil, fmt.Errorf("cannot parse %s: %w", drawingRelsPath, err)
+		}
+		for _, rel := range drawingRels.Rels {
+			if rel.TargetMode == "External" || !strings.Contains(rel.Target, "media/") {
+				continue
+			}
+			mediaPathByRID[rel.ID] = resolvePartPath(drawingPath, rel.Target)
 		}
 	}
 
@@ -536,15 +724,35 @@ func loadDrawings(zr *zip.Reader, sheetIndex int) ([]*Picture, error) {
 			continue
 		}
 
-		// Determine format from extension.
-		format := "png"
-		if strings.HasSuffix(strings.ToLower(mediaPath), ".jpg") || strings.HasSuffix(strings.ToLower(mediaPath), ".jpeg") {
-			format = "jpeg"
-		}
+		// Determine format from the payload's magic bytes, falling back to
+		// the part extension.
+		format := sniffImageFormat(imageData, mediaPath)
 
-		// Calculate width/height from EMUs.
+		// Calculate width/height from EMUs. Excel writes twoCellAnchor
+		// pictures without an explicit extent: their size is the distance
+		// between the from and to markers, approximated here with Excel's
+		// default cell metrics (64×20 px at 96 DPI).
 		width := int(anchor.Pic.SpPr.Xfrm.Ext.width() / emuPerPixel)
 		height := int(anchor.Pic.SpPr.Xfrm.Ext.height() / emuPerPixel)
+		if (width <= 0 || height <= 0) &&
+			(anchor.To.Col != 0 || anchor.To.Row != 0 || anchor.To.ColOff != 0 || anchor.To.RowOff != 0) {
+			const defaultColWidthEMU = 64 * emuPerPixel
+			const defaultRowHeightEMU = 20 * emuPerPixel
+			if width <= 0 {
+				wEMU := int64(anchor.To.Col-anchor.From.Col)*defaultColWidthEMU +
+					(anchor.To.ColOff - anchor.From.ColOff)
+				if w := int(wEMU / emuPerPixel); w > 0 {
+					width = w
+				}
+			}
+			if height <= 0 {
+				hEMU := int64(anchor.To.Row-anchor.From.Row)*defaultRowHeightEMU +
+					(anchor.To.RowOff - anchor.From.RowOff)
+				if h := int(hEMU / emuPerPixel); h > 0 {
+					height = h
+				}
+			}
+		}
 
 		pic := &Picture{
 			Data:   imageData,
@@ -586,14 +794,18 @@ type xmlCFRule struct {
 	Operator   string `xml:"operator,attr,omitempty"`
 	Priority   int    `xml:"priority,attr"`
 	Rank       int    `xml:"rank,attr"`
-	Bottom     int    `xml:"bottom,attr"`
-	Percent    int    `xml:"percent,attr"`
+	Bottom     bool   `xml:"bottom,attr"`
+	Percent    bool   `xml:"percent,attr"`
 	Text       string `xml:"text,attr,omitempty"`
-	StopIfTrue int    `xml:"stopIfTrue,attr,omitempty"`
+	StopIfTrue bool   `xml:"stopIfTrue,attr,omitempty"`
 	// DxfID is a pointer so a literal dxfId="0" is distinguishable from a
 	// missing attribute.
-	DxfID      *int           `xml:"dxfId,attr"`
-	Formula    string         `xml:"formula,omitempty"`
+	DxfID *int `xml:"dxfId,attr"`
+	// CT_CfRule carries up to three <formula> children (a "between" rule
+	// uses two). Formula2 is the legacy element name written by older
+	// versions of this library; it is not part of the schema but still
+	// accepted on load.
+	Formulas   []string       `xml:"formula"`
 	Formula2   string         `xml:"formula2,omitempty"`
 	ColorScale *xmlColorScale `xml:"colorScale"`
 	DataBar    *xmlDataBar    `xml:"dataBar"`
@@ -608,15 +820,15 @@ type xmlColorScale struct {
 type xmlDataBar struct {
 	MinLength int        `xml:"minLength,attr"`
 	MaxLength int        `xml:"maxLength,attr"`
-	ShowValue *int       `xml:"showValue,attr"`
+	ShowValue *bool      `xml:"showValue,attr"`
 	Cfvo      []xmlCfvo  `xml:"cfvo"`
 	Color     xmlCFColor `xml:"color"`
 }
 
 type xmlIconSet struct {
 	IconSet   string    `xml:"iconSet,attr"`
-	ShowValue *int      `xml:"showValue,attr"`
-	Reverse   int       `xml:"reverse,attr"`
+	ShowValue *bool     `xml:"showValue,attr"`
+	Reverse   bool      `xml:"reverse,attr"`
 	Cfvo      []xmlCfvo `xml:"cfvo"`
 }
 
@@ -626,7 +838,16 @@ type xmlCfvo struct {
 }
 
 type xmlCFColor struct {
-	RGB string `xml:"rgb,attr"`
+	RGB     string  `xml:"rgb,attr"`
+	Theme   *int    `xml:"theme,attr"`
+	Tint    float64 `xml:"tint,attr"`
+	Indexed *int    `xml:"indexed,attr"`
+}
+
+// resolve returns the same encoding resolveColor produces so theme-coloured
+// colorScales and dataBars survive regeneration instead of saving rgb="".
+func (c xmlCFColor) resolve() string {
+	return colorEncoding(c.RGB, c.Theme, c.Tint, c.Indexed)
 }
 
 // loadConditionalFormattings reads the conditional formatting rules for the
@@ -645,17 +866,26 @@ func loadConditionalFormattings(ws *Worksheet, rawXML []byte) error {
 			Ref: xcf.rangeRef(),
 		}
 		for _, xrule := range xcf.Rules {
+			// A "between" rule carries two <formula> children; older files
+			// from this library used a nonstandard <formula2> element.
+			formula, formula2 := "", xrule.Formula2
+			if len(xrule.Formulas) > 0 {
+				formula = xrule.Formulas[0]
+			}
+			if len(xrule.Formulas) > 1 {
+				formula2 = xrule.Formulas[1]
+			}
 			rule := &ConditionalFormattingRule{
 				Type:       xrule.Type,
 				Operator:   xrule.Operator,
 				Priority:   xrule.Priority,
-				Formula:    xrule.Formula,
-				Formula2:   xrule.Formula2,
+				Formula:    formula,
+				Formula2:   formula2,
 				Text:       xrule.Text,
-				StopIfTrue: xrule.StopIfTrue != 0,
+				StopIfTrue: xrule.StopIfTrue,
 				Rank:       xrule.Rank,
-				Bottom:     xrule.Bottom != 0,
-				Percent:    xrule.Percent != 0,
+				Bottom:     xrule.Bottom,
+				Percent:    xrule.Percent,
 			}
 			if xrule.DxfID != nil {
 				rule.StyleID = *xrule.DxfID
@@ -667,7 +897,7 @@ func loadConditionalFormattings(ws *Worksheet, rawXML []byte) error {
 					cs.Thresholds = append(cs.Thresholds, CondThreshold{Type: c.Type, Val: c.Val})
 				}
 				for _, c := range xrule.ColorScale.Colors {
-					cs.Colors = append(cs.Colors, c.RGB)
+					cs.Colors = append(cs.Colors, c.resolve())
 				}
 				rule.ColorScale = cs
 			}
@@ -675,18 +905,18 @@ func loadConditionalFormattings(ws *Worksheet, rawXML []byte) error {
 				db := &DataBar{
 					Min:       CondThreshold{Type: xrule.DataBar.Cfvo[0].Type, Val: xrule.DataBar.Cfvo[0].Val},
 					Max:       CondThreshold{Type: xrule.DataBar.Cfvo[1].Type, Val: xrule.DataBar.Cfvo[1].Val},
-					Color:     xrule.DataBar.Color.RGB,
+					Color:     xrule.DataBar.Color.resolve(),
 					MinLength: xrule.DataBar.MinLength,
 					MaxLength: xrule.DataBar.MaxLength,
-					HideValue: xrule.DataBar.ShowValue != nil && *xrule.DataBar.ShowValue == 0,
+					HideValue: xrule.DataBar.ShowValue != nil && !*xrule.DataBar.ShowValue,
 				}
 				rule.DataBar = db
 			}
 			if xrule.IconSet != nil {
 				is := &IconSet{
 					IconSet:   xrule.IconSet.IconSet,
-					HideValue: xrule.IconSet.ShowValue != nil && *xrule.IconSet.ShowValue == 0,
-					Reverse:   xrule.IconSet.Reverse != 0,
+					HideValue: xrule.IconSet.ShowValue != nil && !*xrule.IconSet.ShowValue,
+					Reverse:   xrule.IconSet.Reverse,
 				}
 				if is.IconSet == "" {
 					is.IconSet = "3TrafficLights1" // schema default
@@ -771,7 +1001,14 @@ type xmlPlotArea struct {
 }
 
 type xmlBarChart struct {
-	Series []xmlChartSeries `xml:"ser"`
+	BarDir   *xmlChartStrAttr `xml:"barDir,omitempty"`
+	Grouping *xmlChartStrAttr `xml:"grouping,omitempty"`
+	GapWidth *xmlChartIntAttr `xml:"gapWidth,omitempty"`
+	Series   []xmlChartSeries `xml:"ser"`
+}
+
+type xmlChartIntAttr struct {
+	Val int `xml:"val,attr"`
 }
 
 type xmlLineChart struct {
@@ -828,21 +1065,22 @@ type xmlChartNumRef struct {
 // drawing graphicFrame, when available.
 type chartRef struct {
 	path   string
+	name   string
 	anchor *ChartAnchor
 	width  int
 	height int
 }
 
-// loadCharts reads the chart definitions for the given sheet index.
+// loadCharts reads the chart definitions for the sheet stored at sheetPath.
 //
 // Spec-compliant packages reference charts from the sheet's drawing part
 // through a graphicFrame; files written by older versions of this library
 // referenced them directly from the sheet rels. Both layouts are accepted.
 // Charts reached through a drawing also recover their anchor and size from
 // the graphicFrame.
-func loadCharts(zr *zip.Reader, sheetIndex int) ([]*Chart, error) {
+func loadCharts(zr *zip.Reader, sheetPath string) ([]*Chart, error) {
 	// 1. Find the chart relationships reachable from the sheet.
-	relsPath := fmt.Sprintf("xl/worksheets/_rels/sheet%d.xml.rels", sheetIndex+1)
+	relsPath := relsPathFor(sheetPath)
 	relsRaw, err := readZipFile(zr, relsPath)
 	if err != nil {
 		return nil, nil // No rels means no charts
@@ -858,22 +1096,27 @@ func loadCharts(zr *zip.Reader, sheetIndex int) ([]*Chart, error) {
 
 	// Direct sheet-rels references (legacy layout written by this library).
 	for _, rel := range rels.Rels {
-		if rel.TargetMode == "External" || !strings.Contains(rel.Target, "charts/") {
+		if !relHasType(rel, "/chart", "charts/") {
 			continue
 		}
-		cp := path.Clean(path.Join("xl/worksheets", rel.Target))
-		if !seen[cp] {
-			seen[cp] = true
-			refs = append(refs, chartRef{path: cp})
+		cp := resolvePartPath(sheetPath, rel.Target)
+		if cp == "" || seen[cp] {
+			continue
 		}
+		seen[cp] = true
+		refs = append(refs, chartRef{path: cp})
 	}
 
-	// Drawing-mediated references (spec layout).
+	// Drawing-mediated references (spec layout). Matching by relationship
+	// Type keeps vmlDrawing parts from being parsed as DrawingML.
 	for _, rel := range rels.Rels {
-		if rel.TargetMode == "External" || !strings.Contains(rel.Target, "drawings/") {
+		if !relHasType(rel, "/drawing", "drawings/") {
 			continue
 		}
-		drawingPath := path.Clean(path.Join("xl/worksheets", rel.Target))
+		drawingPath := resolvePartPath(sheetPath, rel.Target)
+		if drawingPath == "" {
+			continue
+		}
 		refs = append(refs, loadDrawingChartRefs(zr, drawingPath, seen)...)
 	}
 
@@ -891,6 +1134,7 @@ func loadCharts(zr *zip.Reader, sheetIndex int) ([]*Chart, error) {
 		}
 
 		chart := &Chart{
+			Name:   ref.name,
 			Width:  400, // Default width
 			Height: 300, // Default height
 		}
@@ -912,6 +1156,15 @@ func loadCharts(zr *zip.Reader, sheetIndex int) ([]*Chart, error) {
 		switch {
 		case pa.BarChart != nil:
 			chart.Type = ChartTypeBar
+			if pa.BarChart.BarDir != nil {
+				chart.BarDir = pa.BarChart.BarDir.Val
+			}
+			if pa.BarChart.Grouping != nil {
+				chart.Grouping = pa.BarChart.Grouping.Val
+			}
+			if pa.BarChart.GapWidth != nil {
+				chart.GapWidth = pa.BarChart.GapWidth.Val
+			}
 			for _, ser := range pa.BarChart.Series {
 				chart.Series = append(chart.Series, extractChartSeries(ser))
 			}
@@ -932,8 +1185,8 @@ func loadCharts(zr *zip.Reader, sheetIndex int) ([]*Chart, error) {
 			}
 		case pa.PieChart != nil:
 			chart.Type = ChartTypePie
-			if len(pa.PieChart.Series) > 0 {
-				chart.Series = append(chart.Series, extractChartSeries(pa.PieChart.Series[0]))
+			for _, ser := range pa.PieChart.Series {
+				chart.Series = append(chart.Series, extractChartSeries(ser))
 			}
 		}
 
@@ -956,6 +1209,44 @@ func loadCharts(zr *zip.Reader, sheetIndex int) ([]*Chart, error) {
 	}
 
 	return charts, nil
+}
+
+// sniffImageFormat identifies an image's format from its magic bytes,
+// falling back to the part's file extension. Extension-only detection
+// mislabeled GIF/BMP/TIFF/EMF/WMF payloads as PNG, producing media parts
+// whose bytes, file name, and content type disagree.
+func sniffImageFormat(data []byte, partPath string) string {
+	switch {
+	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")):
+		return "png"
+	case bytes.HasPrefix(data, []byte("\xff\xd8\xff")):
+		return "jpeg"
+	case bytes.HasPrefix(data, []byte("GIF87a")), bytes.HasPrefix(data, []byte("GIF89a")):
+		return "gif"
+	case bytes.HasPrefix(data, []byte("BM")):
+		return "bmp"
+	case bytes.HasPrefix(data, []byte("II*\x00")), bytes.HasPrefix(data, []byte("MM\x00*")):
+		return "tiff"
+	case bytes.HasPrefix(data, []byte("\x01\x00\x00\x00")):
+		return "emf"
+	case bytes.HasPrefix(data, []byte("\xd7\xcd\xc6\x9a")):
+		return "wmf"
+	}
+	switch lower := strings.ToLower(partPath); {
+	case strings.HasSuffix(lower, ".jpg"), strings.HasSuffix(lower, ".jpeg"):
+		return "jpeg"
+	case strings.HasSuffix(lower, ".gif"):
+		return "gif"
+	case strings.HasSuffix(lower, ".bmp"):
+		return "bmp"
+	case strings.HasSuffix(lower, ".tif"), strings.HasSuffix(lower, ".tiff"):
+		return "tiff"
+	case strings.HasSuffix(lower, ".emf"):
+		return "emf"
+	case strings.HasSuffix(lower, ".wmf"):
+		return "wmf"
+	}
+	return "png"
 }
 
 // loadDrawingChartRefs collects the charts referenced by one drawing part,
@@ -1001,7 +1292,7 @@ func loadDrawingChartRefs(zr *zip.Reader, drawingPath string, seen map[string]bo
 			continue
 		}
 		seen[cp] = true
-		refs = append(refs, chartRef{
+		ref := chartRef{
 			path: cp,
 			anchor: &ChartAnchor{
 				Row:    anchor.From.Row,
@@ -1011,7 +1302,11 @@ func loadDrawingChartRefs(zr *zip.Reader, drawingPath string, seen map[string]bo
 			},
 			width:  int(gf.Xfrm.Ext.width() / emuPerPixel),
 			height: int(gf.Xfrm.Ext.height() / emuPerPixel),
-		})
+		}
+		if gf.NvGraphicFramePr != nil {
+			ref.name = gf.NvGraphicFramePr.CNvPr.Name
+		}
+		refs = append(refs, ref)
 	}
 	return refs
 }
@@ -1212,10 +1507,10 @@ type xmlCacheField struct {
 	Name string `xml:"name,attr"`
 }
 
-// loadPivotTables reads the pivot table definitions for the given sheet index.
-func loadPivotTables(zr *zip.Reader, sheetIndex int) ([]*PivotTable, error) {
+// loadPivotTables reads the pivot table definitions for the sheet stored at
+// sheetPath.
+func loadPivotTables(zr *zip.Reader, sheetPath string) ([]*PivotTable, error) {
 	// 1. Find the pivot table relationships in sheet rels.
-	sheetPath := fmt.Sprintf("xl/worksheets/sheet%d.xml", sheetIndex+1)
 	relsPath := relsPathFor(sheetPath)
 	relsRaw, err := readZipFile(zr, relsPath)
 	if err != nil {
@@ -1265,6 +1560,7 @@ func loadPivotTables(zr *zip.Reader, sheetIndex int) ([]*PivotTable, error) {
 			var cacheDef xmlPivotCacheDefinition
 			if err := xml.Unmarshal(cacheRaw, &cacheDef); err == nil {
 				pt.SourceRef = cacheDef.CacheSource.WorksheetSource.Ref
+				pt.SourceSheet = cacheDef.CacheSource.WorksheetSource.Sheet
 				for _, cf := range cacheDef.CacheFields.Fields {
 					cacheNames = append(cacheNames, cf.Name)
 				}
