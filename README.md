@@ -11,7 +11,7 @@ cells, freeze panes, hyperlinks, row insert/delete), a built-in formula engine w
 references and Excel error values, data validation, conditional formatting, structured tables,
 charts, pivot tables, embedded pictures, VBA project round-tripping, CSV import and export,
 low-memory row streaming for large files, stream I/O over any `io.Reader`/`io.Writer`, and
-Excel-compatible password encryption. The current release is **26.11** — see
+Excel-compatible password encryption. The current release is **26.12** — see
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Navigation
@@ -556,7 +556,7 @@ charts, pivot tables, pictures, VBA storage, and low-memory row access.
 - **[Full API reference](https://reference.aspose.org/cells/go/)** — the complete, browsable
   reference for the public API (the [API reference](#api-reference) section above covers the
   essentials).
-- **[CHANGELOG.md](CHANGELOG.md)** — release history; the current release is **26.11**.
+- **[CHANGELOG.md](CHANGELOG.md)** — release history; the current release is **26.12**.
 - **[AGENTS.md](AGENTS.md)** — the repository's own contribution guide for AI-assisted
   development, covering source-of-truth conventions and areas to avoid changing without review.
 - Found a bug or have a feature request?

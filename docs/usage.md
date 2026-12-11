@@ -1,6 +1,6 @@
 # Aspose.Cells for Go — Usage Guide
 
-> Applies to release **26.11** (2026-11-12). See [CHANGELOG.md](../CHANGELOG.md) for the
+> Applies to release **26.12** (2026-12-09). See [CHANGELOG.md](../CHANGELOG.md) for the
 > release history.
 
 ## Table of Contents

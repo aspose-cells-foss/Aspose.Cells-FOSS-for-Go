@@ -3,13 +3,13 @@
 All notable changes to this project are documented in this file. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses calendar
 versioning aligned with its module major version (`v26`): `26.11` is the November 2026
-release.
+release, `26.12` December 2026's.
 
 Releases before 26.11 predate this file; see the
 [commit history](https://github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/commits/main)
 for earlier changes.
 
-## [Unreleased]
+## [26.12] — 2026-12-09
 
 ### Added
 
@@ -239,4 +239,5 @@ No new deprecations in this release. Previously deprecated APIs remain deprecate
   created, edited, or executed.
 - Stream-loaded workbooks have an empty `FilePath`.
 
+[26.12]: https://github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/releases/tag/v26.12.0
 [26.11]: https://github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/releases/tag/v26.11.0
