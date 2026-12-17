@@ -1,6 +1,6 @@
 # Aspose.Cells FOSS for Go
 
-[![Go Version](https://img.shields.io/badge/Go-%3E%3D1.24-blue)](https://go.dev) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Go Reference](https://pkg.go.dev/badge/github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26.svg)](https://pkg.go.dev/github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26) [![Contributors](https://img.shields.io/github/contributors/aspose-cells-foss/Aspose.Cells-FOSS-for-Go.svg)](https://github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/graphs/contributors)
+[![Go Version](https://img.shields.io/badge/Go-%3E%3D1.24.5-blue)](https://go.dev) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Go Reference](https://pkg.go.dev/badge/github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26.svg)](https://pkg.go.dev/github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26) [![Contributors](https://img.shields.io/github/contributors/aspose-cells-foss/Aspose.Cells-FOSS-for-Go.svg)](https://github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/graphs/contributors)
 
 [![Aspose.Cells FOSS for Go](https://products.aspose.org/media/cells/go/banner-readme.png)](https://products.aspose.org/cells/go/)
 
@@ -11,42 +11,27 @@ cells, freeze panes, hyperlinks, row insert/delete), a built-in formula engine w
 references and Excel error values, data validation, conditional formatting, structured tables,
 charts, pivot tables, embedded pictures, VBA project round-tripping, CSV import and export,
 low-memory row streaming for large files, stream I/O over any `io.Reader`/`io.Writer`, and
-Excel-compatible password encryption. The current release is **26.12** — see
-[CHANGELOG.md](CHANGELOG.md).
+Excel-compatible password encryption.
 
 ## Navigation
 
-- [Aspose.Cells FOSS for Go](#asposecells-foss-for-go)
-  - [Navigation](#navigation)
-  - [At a Glance](#at-a-glance)
-  - [Key Capabilities](#key-capabilities)
-  - [Installation](#installation)
-- [Requires **Go 1.24.5+** (see `go.mod`). Depends only on the Go standard library — no third-party modules.](#requires-go-1245-see-gomod-depends-only-on-the-go-standard-library--no-third-party-modules)
-  - [Dependencies](#dependencies)
-    - [Required Package Dependencies](#required-package-dependencies)
-    - [Native and System Requirements](#native-and-system-requirements)
-  - [Quick Start](#quick-start)
-  - [Additional Examples](#additional-examples)
-    - [Formulas and the Calculation Engine](#formulas-and-the-calculation-engine)
-    - [Data Validation](#data-validation)
-    - [Picture Embedding](#picture-embedding)
-    - [Streaming Large Files](#streaming-large-files)
-    - [Styling](#styling)
-    - [Structured Tables](#structured-tables)
-    - [CSV Import](#csv-import)
-  - [Project Structure](#project-structure)
-  - [API Reference](#api-reference)
-    - [Cells Foss](#cells-foss)
-  - [Documentation \& Resources](#documentation--resources)
-  - [Scope and Limitations](#scope-and-limitations)
-  - [Development and Testing](#development-and-testing)
-  - [Detailed Documentation](#detailed-documentation)
-  - [Constraints](#constraints)
-  - [License](#license)
+- [At a Glance](#at-a-glance)
+- [Key Capabilities](#key-capabilities)
+- [Installation](#installation)
+- [Dependencies](#dependencies)
+- [Quick Start](#quick-start)
+- [Additional Examples](#additional-examples)
+- [Project Structure](#project-structure)
+- [API Reference](#api-reference)
+- [Documentation & Resources](#documentation--resources)
+- [Scope and Limitations](#scope-and-limitations)
+- [Development and Testing](#development-and-testing)
+- [License](#license)
 
 ## At a Glance
 
 ```mermaid
+%%{init: {"flowchart": {"useMaxWidth": true}}}%%
 flowchart TD
   subgraph StartingPoints["Starting Points"]
     direction LR
@@ -87,41 +72,42 @@ flowchart TD
   references (`"A1"`, `"B2"`) and covering `string`, `float64`, `int`, and `bool` values, with
   type-safe `Cell.AsString`/`AsFloat64`/`AsInt` accessors for reading.
 - Font, fill, alignment, and borders combine into a `Style` applied to any cell via
-  `Cell.SetStyle`, with automatic deduplication of identical styles during save. Styles carry
+  `Cell.SetStyle`, with automatic deduplication of identical styles when it is called. Styles carry
   number formats (built-in or custom codes), and `TimeToSerial`/`SerialToTime` convert between
   Go times and Excel date serials (1900 date system).
-- Worksheets support merged cells, column widths, row heights, hidden rows/columns, outline
-  grouping, freeze panes, auto-filters, cell hyperlinks, cell comments (notes), page setup /
-  margins / print options, and sheet protection, plus `InsertRow`/`DeleteRow` that shift cells
-  and every range-bearing feature (merges, validations, tables, chart ranges, anchors —
-  formula text is not rewritten). Workbooks carry defined names (`AddDefinedName`) with
-  Excel's naming rules enforced.
+- Worksheets support merged cells, column widths, row heights, hidden rows and columns, outline
+  grouping, freeze panes, auto-filters, cell hyperlinks, cell comments (notes), page setup,
+  margins, and print options, and sheet protection, plus `InsertRow`/`DeleteRow` that shift cells
+  and every range-bearing feature (merges, validations, tables, chart ranges, anchors — formula
+  text is not rewritten). Workbooks carry defined names (`AddDefinedName`) with Excel's naming
+  rules enforced.
 - Formulas are stored with `Cell.SetFormula` and evaluated by the built-in `CalculateFormula`
-  engine: 53 functions (aggregation, criteria ranges like `SUMIFS`/`COUNTIFS`, lookup, logic
-  incl. `IFERROR`, math, text incl. `TEXT`, and date/time), arithmetic (`+ - * / ^ &`) and
-  comparison operators, cross-sheet references (`Sheet2!A1`, `'My Sheet'!B2:C3`), table
+  engine: 53 functions (aggregation, criteria ranges such as `SUMIFS`/`COUNTIFS`, lookup, logic
+  including `IFERROR`, math, text including `TEXT`, and date/time), arithmetic (`+ - * / ^ &`)
+  and comparison operators, cross-sheet references (`Sheet2!A1`, `'My Sheet'!B2:C3`), table
   structured references (`Sales[Amount]`), and Excel error values (`#DIV/0!` and friends) that
   propagate through evaluation. `Workbook.CalculateAll` refreshes every formula cell's cached
   value in dependency order, with cycle detection.
-- Data validation rules (`DataValidation`) restrict a range to dropdown lists or whole/decimal
-  ranges using any of the eight comparison operators, with custom error messages, error styles,
-  and input prompts; conditional formatting (`ConditionalFormatting`) covers cellIs/text/
+- Data validation rules (`DataValidation`) restrict a range to dropdown lists, whole numbers,
+  decimals, dates, times, text length, or a custom formula; the value-comparing types (whole,
+  decimal, date, time, text length) take any of the eight comparison operators. Rules carry custom
+  error messages, error styles, and input prompts; conditional formatting (`ConditionalFormatting`) covers cellIs/text/
   expression rules with DXF styles plus color scales, data bars, icon sets, and top-N rules;
   structured `Table` ranges add header rows and auto-filters; `Chart` objects (bar, line, pie,
   scatter, area, doughnut, radar) carry axis titles, legends, data labels, and bar
   direction/grouping; `PivotTable` objects summarize a source range (on the same or another
-  sheet); `Picture` objects (PNG or JPEG) embed images; and VBA projects (`vbaProject.bin`)
-  round-trip for `.xlsm` workbooks.
+  sheet) with row, column, and data fields; `Picture` objects (PNG or JPEG) embed images; and VBA
+  projects (`vbaProject.bin`) round-trip for `.xlsm` workbooks.
 - `Workbook.SaveTo` writes to any `io.Writer`, and `LoadFrom`/`LoadFromWithPassword` read from
   any `io.Reader` — HTTP responses, zip entries, and network streams work without touching disk.
 - `Workbook.ExportToCSV` and `Workbook.ImportFromCSV` move data to and from CSV with a
   caller-supplied delimiter; export converts typed cell values to their CSV string form via
-  `CellToString` and writes a UTF-8 BOM with CRLF line endings for Excel, while import infers
-  numeric and boolean types the way Excel does.
+  `CellToString` and writes a UTF-8 BOM with CRLF line endings for Excel; import converts a field
+  to a number only when its canonical text matches exactly, so `007`, `1.50`, and `1e5` stay text.
 - The streaming reader (`StreamingReader.ProcessRows`) handles very large files with row-by-row
   processing, reading directly from the source path without first building the shared
-  `Workbook`/`Worksheet` model, so peak memory stays proportional to the width of one row
-  rather than the whole file.
+  `Workbook`/`Worksheet` model, the sheet XML is streamed, but the shared-strings table is loaded
+  in full, so memory grows with the number of distinct strings rather than staying bounded by one row.
 - `Workbook.SetPassword` adds ECMA-376 Agile Encryption (SHA-512 key derivation, AES-256-CBC,
   HMAC-SHA512 integrity) in a standard OLE/CFB container that Microsoft Excel opens directly;
   `Workbook.CheckPassword` verifies a password in constant time.
@@ -132,14 +118,22 @@ flowchart TD
 go get github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26/aspose/cells_foss
 ```
 
-# Requires **Go 1.24.5+** (see `go.mod`). Depends only on the Go standard library — no third-party modules.
-
 The module supports Go 1.24.5 or later and has zero third-party dependencies — encryption and
-everything else builds on the Go standard library alone. Because the package name (`cells_foss`)
-differs from the module path's final segment (`v26`), import it with an explicit alias:
+everything else builds on the Go standard library alone. The package name (`cells_foss`) matches the last element of its import path, so no alias is needed:
 
 ```go
-import cells_foss "github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26/aspose/cells_foss"
+package main
+
+import (
+	"fmt"
+
+	"github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26/aspose/cells_foss"
+)
+
+func main() {
+	wb := cells_foss.NewWorkbook()
+	fmt.Println(len(wb.Worksheets))
+}
 ```
 
 ## Dependencies
@@ -150,7 +144,7 @@ No required third-party package dependencies.
 
 ### Native and System Requirements
 
-- Go 1.24 or later (`go.mod`'s own `go 1.24.5` directive).
+- Go 1.24.5 or later (`go.mod`'s `go 1.24.5` directive).
 
 ## Quick Start
 
@@ -159,7 +153,7 @@ Create a workbook, write a couple of cells, and save it to disk:
 ```go
 package main
 
-import cells_foss "github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26/aspose/cells_foss"
+import "github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26/aspose/cells_foss"
 
 func main() {
 	// Create.
@@ -177,7 +171,7 @@ func main() {
 
 Run `go run main.go` to produce `hello.xlsx`.
 
-Load an existing workbook, read and update a cell, then save the result:
+Load an existing workbook, read and update a cell, then save the result. This is a fragment, not a complete program: add `package main`, wrap it in `func main()`, add the `fmt` and `cells_foss` imports, and create `input.xlsx` in the working directory first.
 
 ```go
 wb, _ := cells_foss.LoadWorkbook("input.xlsx")
@@ -192,10 +186,15 @@ wb.Save("output.xlsx")
 
 ## Additional Examples
 
-Runnable programs for every capability live under `examples/` in the repository. The formula
+Runnable programs for most capabilities live under `examples/` in the repository. No example
+covers page setup (`SetPageSetup`, `SetPageMargins`, `SetPrintOptions`), sheet protection
+(`SetSheetProtection`), renaming a worksheet (`RenameWorksheet`), or the filtered and ranged
+streaming readers (`ProcessRowsWithFilter`, `ProcessRowsWithRange`, `ProcessRowsWithColumns`). The formula
 engine example is shown directly below; the rest are collapsed for space.
 
 ### Formulas and the Calculation Engine
+
+This is a fragment, not a complete program: add `package main` and the `fmt` and `cells_foss` imports as in the Quick Start. It writes to `outputfiles/`, so create that directory first with `mkdir outputfiles`; the library does not create it and the Save error is not checked.
 
 ```go
 func main() {
@@ -255,6 +254,8 @@ func main() {
 
 ### Data Validation
 
+This is a fragment, not a complete program: add `package main` and the `fmt` and `cells_foss` imports as in the Quick Start. It writes to `outputfiles/`, so create that directory first with `mkdir outputfiles`; the library does not create it and the Save error is not checked.
+
 ```go
 func main() {
 	wb := cells_foss.NewWorkbook()
@@ -286,19 +287,42 @@ func main() {
 
 ### Picture Embedding
 
+This is a complete program. It writes to `outputfiles/`, so create that directory first with `mkdir outputfiles`; the library does not create it and the Save error is not checked.
+
 ```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+
+	"github.com/aspose-cells-foss/Aspose.Cells-FOSS-for-Go/v26/aspose/cells_foss"
+)
+
+// generateSmallPNG encodes a 1x1 white PNG image with the standard library.
+func generateSmallPNG() []byte {
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.White)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
 func main() {
 	wb := cells_foss.NewWorkbook()
 	ws := wb.Worksheets[0]
 
 	ws.Cells().Set("A1", "Product Catalog")
 
-	// generateSmallPNG returns a minimal PNG for the example; see
-	// examples/picture/main.go for the full helper.
 	pic := cells_foss.NewPicture(generateSmallPNG(), "png")
 	pic.Width = 100
 	pic.Height = 80
-	pic.SetAnchor(5, 1) // row 5, column B
+	pic.SetAnchor(4, 1) // Excel row 5, column B (0-based row 4, column 1)
 
 	if err := ws.AddPicture(pic); err != nil {
 		fmt.Printf("Error adding picture: %v\n", err)
@@ -310,6 +334,8 @@ func main() {
 ```
 
 ### Streaming Large Files
+
+This is a fragment, not a complete program: it needs `outputfiles/streaming_data.xlsx` to exist first, and `package main`, the `fmt` and `os` imports, and the `cells_foss` import added as in the Quick Start.
 
 ```go
 func main() {
@@ -336,6 +362,8 @@ func main() {
 
 ### Styling
 
+This is a fragment, not a complete program: add `package main` and the `cells_foss` import as in the Quick Start. It writes to `outputfiles/`, so create that directory first with `mkdir outputfiles`; the library does not create it and the Save error is not checked.
+
 ```go
 func main() {
 	wb := cells_foss.NewWorkbook()
@@ -344,14 +372,6 @@ func main() {
 	boldStyle := cells_foss.NewStyle()
 	boldStyle.Font.Bold = true
 	boldStyle.Font.Size = 12
-
-	highlightStyle := cells_foss.NewStyle()
-	highlightStyle.Font.Color = "FFFFFFFF"
-	highlightStyle.Font.Bold = true
-	highlightStyle.Fill = &cells_foss.Fill{
-		Type:  cells_foss.FillTypeSolid,
-		Color: "FF4472C4",
-	}
 
 	headers := []string{"Item", "Category", "Price", "In Stock"}
 	for i, h := range headers {
@@ -366,6 +386,8 @@ func main() {
 ```
 
 ### Structured Tables
+
+This is a fragment, not a complete program: add `package main` and the `cells_foss` import as in the Quick Start. It writes to `outputfiles/`, so create that directory first with `mkdir outputfiles`; the library does not create it and the Save error is not checked.
 
 ```go
 func main() {
@@ -389,6 +411,8 @@ func main() {
 ```
 
 ### CSV Import
+
+This is a fragment, not a complete program: it needs `outputfiles/employees.csv` to exist first, and `package main`, the `fmt` and `os` imports, and the `cells_foss` import added as in the Quick Start.
 
 ```go
 func main() {
@@ -421,55 +445,58 @@ verification tool, and a usage guide alongside it at the repository root:
 │   ├── cell.go / cells.go    #   Cell model and A1-keyed collection
 │   ├── style.go              #   Font, fill, border, alignment, number format
 │   ├── number_format.go      #   Number format codes and Excel date serials (1900 system)
-│   ├── layout.go             #   Merges, widths, heights, hidden rows/cols, outlines, freeze, filter
+│   ├── layout.go             #   Merges, column widths, row heights, freeze panes, auto-filter
+│   ├── pagesetup.go          #   Page setup and print options
+│   ├── comments.go           #   Cell comments (notes)
+│   ├── defined_names.go      #   Workbook defined names (AddDefinedName naming rules)
 │   ├── rowops.go             #   InsertRow/DeleteRow with full feature shifting
 │   ├── hyperlink.go          #   Cell hyperlinks (external and internal)
-│   ├── comments.go           #   Cell notes with vmlDrawing generation and round-trip
-│   ├── defined_names.go      #   Named ranges/formulas (definedNames block)
-│   ├── pagesetup.go          #   Page setup, margins, print options, sheet protection
 │   ├── formula_engine.go     #   Formula evaluation (functions, arithmetic, cross-sheet refs)
+│   ├── functions_ext.go      #   Extended built-in formula functions (31 of the 53)
+│   ├── recalc.go             #   CalculateAll and CalculateSheet with dependency ordering and cycle handling
 │   ├── error_value.go        #   Excel error values with propagation through formulas
 │   ├── datavalidation.go     #   Data validation (types and comparison operators)
 │   ├── conditional_format.go #   Conditional formatting (DXF, scales, bars, icons, top-N)
 │   ├── table.go              #   Structured tables
-│   ├── chart.go              #   Charts: bar, line, pie, scatter, area; axes and legend
+│   ├── structured_refs.go    #   Table structured references (minimum viable subset)
+│   ├── chart.go              #   Charts: bar, line, pie, scatter, area, doughnut, radar; axes, legend, data labels
 │   ├── pivot_table.go        #   Pivot tables
 │   ├── picture.go            #   Picture embedding
 │   ├── macro.go              #   VBA project storage (.xlsm round-trip)
 │   ├── csv_handler.go        #   CSV import/export
+│   ├── test_helpers.go       #   Shared test fixtures: MinimalPNG, WriteTestXLSX, ReadTestZipEntry
 │   ├── streaming_reader.go   #   Streaming row reader for large files
 │   ├── crypto.go             #   Agile Encryption (SHA-512 + AES-256-CBC)
 │   ├── olecfb.go             #   OLE/CFB container for encrypted workbooks
 │   ├── errors.go             #   Custom error types
 │   ├── xmlloader.go / xmlsaver.go                    # Workbook and sheet XML load/save
 │   ├── xml_feature_loader.go / xml_feature_saver.go  # Styles, tables, drawings, CF, charts
-│   ├── xml_sharedstrings_loader.go                   # sharedStrings.xml loading
-│   └── test_helpers.go       #   Deprecated helpers used by tests/
+│   └── xml_sharedstrings_loader.go                   # sharedStrings.xml loading
 ├── tests/                    # Integration tests (public API)
-├── examples/                 # 23 runnable example programs
-│   ├── basic/                #   Create and save
-│   ├── load_modify_save/     #   Load → modify → save
-│   ├── typed_access/         #   Type-safe cell accessors
-│   ├── style/                #   Style application
-│   ├── number_format/        #   Number formats and date serials
-│   ├── formula/              #   Formulas and calculation
-│   ├── layout/               #   Merges, widths, hidden rows/cols, outlines, freeze panes
-│   ├── row_operations/       #   InsertRow/DeleteRow shifting
-│   ├── stream_io/            #   SaveTo/LoadFrom over buffers
-│   ├── streaming/            #   Streaming large data
-│   ├── add_worksheet/        #   Adding named worksheets
-│   ├── comments/             #   Cell notes (add, edit, remove)
-│   ├── defined_names/        #   Named ranges and formulas
-│   ├── data_validation/      #   Data validation rules and operators
-│   ├── conditional_format/   #   Conditional formatting rules
-│   ├── table/                #   Structured tables
-│   ├── chart/                #   Charts with axes and legend
-│   ├── pivot_table/          #   Pivot tables
-│   ├── picture/              #   Picture embedding
-│   ├── macro/                #   VBA project round-trip (.xlsm)
-│   ├── encryption/           #   Password-protected workbooks
-│   ├── csv_export/           #   CSV export
-│   ├── csv_import/           #   CSV import
+├── examples/                 # Runnable example programs
+│   ├── add_worksheet/            #   Adding named worksheets
+│   ├── basic/                    #   Create and save
+│   ├── chart/                    #   Charts with axes and legend
+│   ├── comments/                 #   Cell comments (notes)
+│   ├── conditional_format/       #   Conditional formatting rules
+│   ├── csv_export/               #   CSV export
+│   ├── csv_import/               #   CSV import
+│   ├── data_validation/          #   Data validation
+│   ├── defined_names/            #   Workbook and sheet-scoped defined names
+│   ├── encryption/               #   Password-protected workbooks
+│   ├── formula/                  #   Formulas and calculation
+│   ├── layout/                   #   Merges, widths, freeze panes, auto-filter
+│   ├── load_modify_save/         #   Load, modify, save
+│   ├── macro/                    #   VBA project round-trip (.xlsm)
+│   ├── number_format/            #   Number formats and date serials
+│   ├── picture/                  #   Picture embedding
+│   ├── pivot_table/              #   Pivot tables
+│   ├── row_operations/           #   Row insertion and deletion
+│   ├── stream_io/                #   Save to and load from in-memory streams
+│   ├── streaming/                #   Streaming large data
+│   ├── style/                    #   Style application
+│   ├── table/                    #   Structured tables
+│   ├── typed_access/             #   Typed cell accessors
 │   └── go.mod                #   Separate module for examples (see Development and Testing)
 ├── docs/                     # Documentation
 │   └── usage.md              #   Detailed usage guide
@@ -477,7 +504,6 @@ verification tool, and a usage guide alongside it at the repository root:
 │   └── check_open_xlsx.go    #   .xlsx structure validator
 ├── doc.go                    # Package-level documentation
 ├── AGENTS.md                 # AI-assisted development guide
-├── CHANGELOG.md              # Release history
 ├── go.mod
 ├── go.sum
 └── README.md
@@ -486,64 +512,34 @@ verification tool, and a usage guide alongside it at the repository root:
 ## API Reference
 
 The library's public surface is centered on `Workbook` and `Worksheet` — created with
-`NewWorkbook`/`LoadWorkbook` (or `LoadFrom`/`SaveTo` for streams) and exposing a `*Cells`
-collection through `Worksheet.Cells()` — with supporting types for styles and number formats,
-layout and hyperlinks, formulas and error values, validation, conditional formatting, tables,
-charts, pivot tables, pictures, VBA storage, and low-memory row access.
+`NewWorkbook`/`LoadWorkbook` and exposing a `*Cells` collection through `Worksheet.Cells()` — with
+supporting types (`Style`, `DataValidation`, `Table`, `Picture`, `StreamingReader`) for styling,
+validation, structured ranges, images, and low-memory row access. Charts, pivot tables,
+conditional formatting, VBA project round-tripping, and password encryption are also part of the
+public API (see [Key Capabilities](#key-capabilities)); their reference pages are pending a
+documentation-site regeneration and are not yet listed in the table below.
 
 <details>
 <summary>View the Supported Public API Surface</summary>
 
-### Cells Foss
+### Aspose
 
-| Class                       | Description                                                                                                                     |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `Alignment`                 | Alignment controls how cell content is positioned within the cell bounds.                                                       |
-| `Border`                    | Border defines which sides of a cell have a visible rule and the colour of those rules.                                         |
-| `BorderSide`                | One edge of a cell border: line style ("thin", "medium", "dashed", …) and colour.                                              |
-| `BorderSides`               | Per-side border styles and colours, taking precedence over Border's booleans.                                                   |
-| `Cell`                      | Cell represents a single cell in a worksheet grid.                                                                              |
-| `CellNotFoundError`         | Error returned by `Cells.Get` when the reference does not exist in the worksheet.                                               |
-| `Cells`                     | Cells is a collection of Cell values indexed by A1-style string references (e.g. "A1", "B2", "Z100").                           |
-| `Chart`                     | Chart represents a chart embedded in a worksheet (bar, line, pie, scatter, area).                                               |
-| `ChartAnchor`               | ChartAnchor specifies the cell-based position and size of a chart on the worksheet.                                             |
-| `ChartAxis`                 | ChartAxis configures one axis of a Cartesian chart (title, visibility).                                                         |
-| `ChartDataLabels`           | Chart-level data-label configuration (value/category/series/percent/legend key).                                                |
-| `ChartLegend`               | ChartLegend configures a chart's legend (position, overlay).                                                                    |
-| `ChartSeries`               | ChartSeries represents a single data series, referencing its category and value ranges.                                         |
-| `ChartType`                 | Enum of the supported chart types.                                                                                              |
-| `ColorScale`                | ColorScale is a gradient color-scale rule with thresholds and matching ARGB colours.                                            |
-| `Comment`                   | Cell note (legacy comment) with author and text; round-trips with its vmlDrawing companion.                                     |
-| `CondThreshold`             | CondThreshold is one color-scale stop, data-bar endpoint, or icon-set cutoff.                                                   |
-| `ConditionalFormatting`     | ConditionalFormatting is a group of conditional-formatting rules applied to a range of cells (sqref).                           |
-| `ConditionalFormattingRule` | ConditionalFormattingRule represents a single rule (cellIs, text, expression, colorScale, dataBar, iconSet, top10).             |
-| `DataBar`                   | DataBar is an in-cell data-bar rule.                                                                                            |
-| `DataValidation`            | DataValidation represents a single data-validation rule applied to a range of cells on a worksheet.                            |
-| `DefinedName`               | Named range or named formula from the workbook's definedNames block (workbook-wide or sheet-scoped).                            |
-| `ErrorValue`                | Excel error values (`#DIV/0!`, `#N/A`, …) usable as cell values and returned by formula evaluation.                             |
-| `Fill`                      | Fill describes the background appearance of a cell.                                                                             |
-| `Font`                      | Font describes the typographic properties applied to cell text.                                                                 |
-| `FormulaError`              | Error returned when a formula cannot be parsed or evaluated.                                                                    |
-| `Hyperlink`                 | Hyperlink is a cell hyperlink — external (`Target`) or internal (`Location`).                                                   |
-| `IconSet`                   | IconSet is an icon-set rule with per-icon thresholds (17 built-in icon sets).                                                   |
-| `InvalidRefError`           | Error for cell references that cannot be parsed.                                                                                |
-| `LegendPosition`            | Enum of where a chart legend is drawn.                                                                                          |
-| `PageMargins`               | Printed-page margins in inches.                                                                                                 |
-| `PageSetup`                 | Printed-page settings: orientation, paper size, scale, fit-to-page.                                                             |
-| `Picture`                   | Picture represents an image embedded in a worksheet.                                                                            |
-| `PivotDataField`            | PivotDataField represents a value field in a pivot table with its aggregation.                                                  |
-| `PivotTable`                | PivotTable represents a pivot table on a worksheet (row, column, and data fields).                                              |
-| `PrintOptions`              | Print flags: centered horizontally/vertically, gridlines, row/column headings.                                                  |
-| `RowCallback`               | RowCallback is invoked by StreamingReader.ProcessRows once for every row in the worksheet.                                      |
-| `SheetNotFoundError`        | Error for a formula reference to a sheet name that does not exist in the workbook.                                              |
-| `SheetProtection`           | Sheet protection flags and stored password hash; `NewSheetProtection` returns Excel's defaults.                                 |
-| `StreamOptions`             | Optional row/column filters for StreamingReader; zero values mean no filtering.                                                 |
-| `StreamingReader`           | StreamingReader reads an .xlsx workbook row by row without loading the entire sheet XML into memory.                            |
-| `Style`                     | Style groups font, fill, alignment, border, and number-format settings into a named formatting record.                          |
-| `Table`                     | Table represents a structured range of data (a "table" in Excel terminology) with optional header row and built-in auto-filter. |
-| `VBAProject`                | Raw `vbaProject.bin` storage for macro-enabled (.xlsm) round-trips.                                                             |
-| `Workbook`                  | Workbook is the top-level object representing an Excel workbook.                                                                |
-| `Worksheet`                 | Worksheet represents a single sheet within a workbook.                                                                          |
+| Class | Description |
+|---|---|
+| `Alignment` | Alignment controls how cell content is positioned within the cell bounds. |
+| `Border` | Border defines which sides of a cell have a visible rule and the colour of those rules. |
+| `Cell` | Cell represents a single cell in a worksheet grid. |
+| `Cells` | Cells is a collection of Cell values indexed by A1-style string references (e.g. "A1", "B2", "Z100"). |
+| `DataValidation` | DataValidation represents a single data-validation rule applied to a range of cells on a worksheet. |
+| `Fill` | Fill describes the background appearance of a cell. |
+| `Font` | Font describes the typographic properties applied to cell text. |
+| `Picture` | Picture represents an image embedded in a worksheet. |
+| `RowCallback` | RowCallback is invoked by StreamingReader.ProcessRows once for every row in the worksheet. |
+| `StreamingReader` | StreamingReader reads an .xlsx workbook row by row without loading the entire sheet XML into memory. |
+| `Style` | Style groups font, fill, alignment, and border settings into a formatting record. |
+| `Table` | Table represents a structured range of data (a "table" in Excel terminology) with optional header row and built-in auto-filter. |
+| `Workbook` | Workbook is the top-level object representing an Excel workbook. |
+| `Worksheet` | Worksheet represents a single sheet within a workbook. |
 
 </details>
 
@@ -554,8 +550,8 @@ charts, pivot tables, pictures, VBA storage, and low-memory row access.
 - **[How-to guides & FAQ](https://kb.aspose.org/cells/go/)** — Go knowledge base for Aspose.Cells
   FOSS: how-to articles, FAQ, and troubleshooting guides.
 - **[Full API reference](https://reference.aspose.org/cells/go/)** — the complete, browsable
-  reference for the public API (the [API reference](#api-reference) section above covers the
-  essentials).
+  reference for the currently-documented public types (the [API reference](#api-reference)
+  section above covers the essentials).
 - **[CHANGELOG.md](CHANGELOG.md)** — release history; the current release is **26.12**.
 - **[AGENTS.md](AGENTS.md)** — the repository's own contribution guide for AI-assisted
   development, covering source-of-truth conventions and areas to avoid changing without review.
@@ -566,26 +562,28 @@ charts, pivot tables, pictures, VBA storage, and low-memory row access.
 
 - Cell references are A1-style strings only (`"A1"`, `"B2"`); tuple/array indices (e.g. `[0, 0]`)
   are not supported.
-- `CalculateFormula` covers 53 functions, arithmetic/comparison operators, same-workbook
-  cross-sheet references, and table structured references; the full Excel function library and
-  external-workbook references (`[Book.xlsx]Sheet!A1`) are not included. Recalculation is
-  on-demand via `Workbook.CalculateAll` — editing a cell does not automatically re-evaluate
-  dependents. `InsertRow`/`DeleteRow` shift references but never rewrite formula text.
+- `CalculateFormula` covers the engine's 53 built-in functions (22 in the core switch and 31 in the extended set), arithmetic and
+  comparison operators, and same-workbook cross-sheet references; the full Excel function library
+  and external-workbook references (`[Book.xlsx]Sheet!A1`) are not included. Formula values are
+  recalculated only through `Workbook.CalculateAll` or `Worksheet.CalculateSheet`. `InsertRow`/`DeleteRow` shift cell positions and range
+  features, but formula text is not rewritten.
 - Number formats use the 1900 date system only: `TimeToSerial`/`SerialToTime` reject serials
   below 61 (ambiguous because of Excel's 1900 leap-year bug) and dates beyond 9999-12-31. The
   1904 date system is not supported.
-- Charts cover bar, line, pie, scatter, area, doughnut, and radar with axis titles, hidden
-  axes, legends, and chart-level data labels; 3D and combo charts, secondary axes, per-series
-  label formatting, and gridline styling are not supported, and chart data is referenced by
-  cell range, not embedded. Pivot tables cover row, column, and data fields; calculated
-  fields, grouping, and custom aggregations are not supported.
+- Charts cover bar, line, pie, scatter, area, doughnut, and radar with axis titles, hidden axes, legends, and data labels;
+  3D and combo charts, secondary axes, and gridline styling are not supported, and
+  chart data is referenced by cell range, not embedded. Pivot tables cover row, column, and
+  data fields; calculated fields, grouping, and custom aggregations are not supported.
 - Conditional formatting does not cover the Excel 2010+ extensions (x14 gradient data bars,
   negative-value formats).
-- Hidden rows/columns, outline grouping, print setup, and sheet protection are not modeled.
-  Parts the library does not model (themes, docProps, comments, calcChain) are preserved
-  byte-for-byte on round-trip instead.
+- Parts the library does not model are preserved byte-for-byte on round-trip when the
+  workbook is unmodified; a modified save keeps `docProps/`, `xl/theme/`, `customXml/`, and the VBA project
+  (`xl/vbaProject.bin`) when present.
 - VBA support is storage-only: `vbaProject.bin` bytes round-trip, but VBA code cannot be
   created, edited, or executed.
+- CSV import (`ImportFromCSV`) converts a field to a number only when its canonical text matches
+  exactly, so `007`, `1.50`, and `1e5` stay text; export (`ExportToCSV`) converts typed cell
+  values to their CSV string form via `CellToString`.
 - On save, unmodified content is reused verbatim from the original XML byte-for-byte, and only
   content touched since load is regenerated — round-trip fidelity depends on this split, not a
   full re-serialization of every part.
@@ -627,23 +625,12 @@ published release, only to satisfy Go's own version-string syntax. If building o
 under `examples/` reports an invalid module version, replace that line's version with any
 well-formed pseudo-version for major version 26 and re-run.
 
-Example programs under `examples/` write their output files to `examples/outputfiles/` (created
-on first run) — avoid committing generated `.xlsx`/`.csv` files or that directory's contents.
+Most example programs write their output to relative `outputfiles/` paths in the working directory; `examples/stream_io` works entirely in memory. The library does not create that directory, so create it before running an example. The bundled loop above also reaches `outputfiles/` once it exists; that directory has no Go file, so `go run` reports "no Go files" for it and the remaining examples still run. Avoid committing generated `.xlsx`/`.csv` files or that directory's contents.
 
 For a complete usage walkthrough beyond this README, see the repository's own
 [docs/usage.md](docs/usage.md).
 
-## Detailed Documentation
-
-For the complete API reference and usage guide, see **[docs/usage.md](docs/usage.md)**.
-
-## Constraints
-
-- **A1-style references** (e.g. `"A1"`, `"B2"`) — tuple/array indices (e.g. `[0, 0]`) are not supported
-- Modified content regenerates XML; unmodified content reuses original XML
-- ECMA-376-compatible element ordering
-- No third-party dependencies — Go standard library only
-- Do not commit generated `.xlsx` files or contents of `outputfiles/`
+</details>
 
 ## License
 
